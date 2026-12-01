@@ -41,7 +41,9 @@ export function buildBlocks(events: CarafeEvent[], pieces: EventPieces[]): TurnB
   let cur: TurnBlock | null = null;
   for (const ev of events) {
     const p = pieceBySeq.get(ev.seq) ?? { seq: ev.seq, kind: ev.kind, lines: [], chars: 0, ts: ev.ts ?? null };
-    const isUserTurn = ev.kind === "user" && p.lines.some((line) => line.startsWith("**user:**"));
+    // The rendered owner line is authoritative: older imports store a
+    // response_item role-user record under kind "assistant".
+    const isUserTurn = p.lines.some((line) => line.startsWith("**user:**"));
     if (isUserTurn || !cur) {
       if (cur) cur.endSeq = ev.seq - 1;
       cur = {

@@ -56,4 +56,6 @@ export interface SessionPlan {
   gold: GoldUnit[];
   distractors: Distractor[];
   expectedBoundaries: Array<{ kind: "gap" | "branch" | "cwd"; beat: BeatId }>;
+  /** The Codex bench can exercise both native owner-message layouts. */
+  codexUserShape?: "old" | "new";
 }

@@ -178,7 +178,7 @@ fetch_asset() {
   # $1 = asset name, $2 = destination path
   if [ -n "$TOKEN" ]; then
     id=$(asset_id_for "$1")
-    [ -n "$id" ] || return 1
+    [ -n "$id" ] || return 3
     curl -fsSL -K "$curl_cfg" -H "Accept: application/octet-stream" \
          -o "$2" "https://api.github.com/repos/$REPO/releases/assets/$id"
   else
@@ -187,9 +187,16 @@ fetch_asset() {
 }
 
 say "downloading $asset"
-fetch_asset "$asset" "$tmp/$asset" \
-  || die "no asset named $asset on release v$resolved.
+if fetch_asset "$asset" "$tmp/$asset"; then
+  :
+else
+  fetch_status=$?
+  if [ "$fetch_status" -eq 22 ] || [ "$fetch_status" -eq 3 ]; then
+    die "no asset named $asset on release v$resolved.
   Built targets are listed at https://github.com/$REPO/releases/tag/v$resolved"
+  fi
+  die "download failed for $asset (curl exit code $fetch_status). Please re-run the installer."
+fi
 
 # ---- verify ----------------------------------------------------------------
 

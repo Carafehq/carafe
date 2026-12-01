@@ -13,6 +13,7 @@
 import { mkdirSync, readFileSync } from "fs";
 import { dirname, join } from "path";
 import { atomicWriteFileSync } from "../format/store";
+import { processStartedAt } from "./startup";
 
 /** What the watcher is doing. `protected-folder` means: inside the first open of
  *  `folder`, which is where a macOS permission prompt holds a process. */
@@ -22,6 +23,8 @@ export interface WatchHeartbeat {
   version: 1;
   pid: number;
   startedAt: string;
+  /** process start reconstructed from process.uptime(), before Carafe code ran */
+  processStartedAt: string;
   /** when this file was last written: the heartbeat itself */
   at: string;
   /** when the last tick completed; null before the first one */
@@ -58,8 +61,8 @@ export function heartbeatPath(root: string): string {
   return join(root, "state", "watch-heartbeat.json");
 }
 
-export function newHeartbeat(nowIso = new Date().toISOString(), pid = process.pid): WatchHeartbeat {
-  return { version: 1, pid, startedAt: nowIso, at: nowIso, lastTickAt: null, stage: "starting", detail: null, stageSince: nowIso, deniedFolders: [], catchingUp: null };
+export function newHeartbeat(nowIso = new Date().toISOString(), pid = process.pid, processStartedAtIso = processStartedAt): WatchHeartbeat {
+  return { version: 1, pid, startedAt: nowIso, processStartedAt: processStartedAtIso, at: nowIso, lastTickAt: null, stage: "starting", detail: null, stageSince: nowIso, deniedFolders: [], catchingUp: null };
 }
 
 /** Enter a stage (the stamp moves only when the stage or its detail changes). */
@@ -84,6 +87,16 @@ export function readHeartbeat(root: string): WatchHeartbeat | null {
     if (parsed.version !== 1 || typeof parsed.at !== "string" || typeof parsed.pid !== "number" || typeof parsed.stage !== "string") return null;
     return { ...parsed, deniedFolders: Array.isArray(parsed.deniedFolders) ? parsed.deniedFolders : [], catchingUp: validCatchUp(parsed.catchingUp) } as WatchHeartbeat;
   } catch { return null; }
+}
+
+/** True only when a live watcher has written a recent heartbeat. Interactive
+ * commands use this to decide whether the watcher can be trusted to drain a
+ * deferred search refresh. */
+export function watcherHeartbeatFresh(root: string, nowMs = Date.now(), maxAgeMs = HEARTBEAT_STALE_MS): boolean {
+  const hb = readHeartbeat(root);
+  if (!hb || !pidAlive(hb.pid)) return false;
+  const at = Date.parse(hb.at);
+  return Number.isFinite(at) && nowMs - at >= 0 && nowMs - at < maxAgeMs;
 }
 
 function validCatchUp(value: unknown): CatchUpSummary | null {

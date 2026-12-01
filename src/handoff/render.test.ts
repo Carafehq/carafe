@@ -105,7 +105,7 @@ describe("renderHandoff", () => {
     expect(result.text).toBe([
       "# Handoff: test session",
       // v6/V8 — the second line of the file, when nobody answered the questions
-      `> **No outgoing-agent answers.** This file is extraction only: nobody who did the work said what is live, what is half-done or what not to do. Ask the outgoing agent: carafe handoff ${sessionId} --questions`,
+      `**No outgoing-agent answers.** This file is extraction only: nobody who did the work said what is live, what is half-done or what not to do. Ask the outgoing agent: carafe handoff ${sessionId} --questions`,
       "",
       // round 8 — a three-line header: the session, the repositories, how it was made
       `- session: ${sessionId} (codex) · 2 events · 0 tool calls · 2026-01-01T10:00:00Z → 2026-01-01T11:00:00Z`,

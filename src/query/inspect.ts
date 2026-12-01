@@ -13,13 +13,15 @@ export function runShow(id: string, opts: { seq?: string; thinking?: boolean; ma
   const store = new CarafeStore();
   const d = findSession(store, id);
   if (!d) { console.error(`no session "${id}". try: carafe list`); process.exit(1); }
+  const allEvents = readSession(store, d.tool, d.sessionId);
   let [a, b] = [0, Number.MAX_SAFE_INTEGER];
   if (opts.seq) {
-    const m = opts.seq.match(/^(\d+)-(\d+)$/);
-    if (!m) { console.error(`--seq wants A-B (e.g. 120-180)`); process.exit(1); }
-    a = Number(m[1]); b = Number(m[2]);
+    const m = opts.seq.match(/^(\d+)(?:-(\d+))?$/);
+    if (!m) { console.error(`--seq wants N or A-B (e.g. 120 or 120-180)`); process.exit(1); }
+    const offset = d.legacySeqOffsets?.[id] ?? 0;
+    a = Number(m[1]) + offset; b = m[2] == null ? Number(m[1]) + offset : Number(m[2]) + offset;
   }
-  const events = readSession(store, d.tool, d.sessionId).filter((e) => e.seq >= a && e.seq <= b);
+  const events = allEvents.filter((e) => e.seq >= a && e.seq <= b);
   const hits: Record<string, number> = {};
   // `show` is the thing every clip marker points at: it must never clip again.
   // --max-chars is the only cap here, and it is the caller's.

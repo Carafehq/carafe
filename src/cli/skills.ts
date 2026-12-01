@@ -22,6 +22,7 @@ export type SkillsOptions = {
   claude?: boolean;
   codex?: boolean;
   force?: boolean;
+  onlyInstalled?: boolean;
 };
 
 function configuredRoot(variable: string, suffix: string): { actual: string; display: string } {
@@ -153,8 +154,10 @@ function uninstall(target: Target): void {
 }
 
 export function runSkills(subcommand: string | undefined, options: SkillsOptions = {}): number {
-  const selected = targets(options);
+  const requested = targets(options);
+  const selected = options.onlyInstalled ? requested.filter((target) => pathExists(target.path)) : requested;
   if (!selected.length) {
+    if (options.onlyInstalled) return 0;
     console.error("usage: carafe skills install|status|uninstall [--claude] [--codex] [--force]");
     return 1;
   }
@@ -173,6 +176,6 @@ export function runSkills(subcommand: string | undefined, options: SkillsOptions
     for (const target of selected) uninstall(target);
     return 0;
   }
-  console.error("usage: carafe skills install [--claude] [--codex] [--force]\n       carafe skills status [--claude] [--codex]\n       carafe skills uninstall [--claude] [--codex]");
+  console.error("usage: carafe skills install [--claude] [--codex] [--force] [--only-installed]\n       carafe skills status [--claude] [--codex]\n       carafe skills uninstall [--claude] [--codex]");
   return 1;
 }

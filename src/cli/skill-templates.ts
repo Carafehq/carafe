@@ -50,6 +50,8 @@ With no arguments, greet with \`carafe list\` and offer the moves below.
   \`carafe show <session-id> --seq A-B\` (verbatim trace section)
 - "volunteer relevant pointers from the handed-off session as I work" →
   \`carafe reflex install\` (the fail-silent prompt reflex for Claude Code and Codex; Codex asks you to trust it via /hooks)
+- "work alongside other sessions in this repository" → run \`carafe board\` before editing, reserve the area with
+  \`carafe reserve <path...>\`, and leave \`carafe note "..."\` when you stop; release it with \`carafe release <path...>\`.
 - "hand off THIS session / the session we are in" →
   \`carafe handoff current\` — resolves the session being
   written right now (fresh import included) and writes a brief for any tool.
@@ -130,6 +132,8 @@ If \`carafe --version\` fails, tell the user to install carafe first and stop.
   \`carafe show <session-id> --seq A-B\` (verbatim trace section)
 - "volunteer relevant pointers from the handed-off session as I work" →
   \`carafe reflex install\` (the fail-silent prompt reflex for Claude Code and Codex; Codex asks you to trust it via /hooks)
+- "work alongside other sessions in this repository" → before editing in a repository other sessions use, run
+  \`carafe board\`; reserve the area you are changing; leave a note when you stop.
 - "hand off THIS session / the session we are in" →
   \`carafe handoff current\` — resolves the session being
   written right now (fresh import included) and writes a brief for any tool.

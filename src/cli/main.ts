@@ -12,7 +12,7 @@ import { readSession } from "../format/sessions";
 import { AmbiguousSessionIdError, findSession, latestSession } from "../query/sessions";
 import { renderHandoff } from "../handoff/render";
 import { egressScrub } from "../redact/egress";
-import { listCheckpoints, mirrorCheckpointToGit, takeManualCheckpoint } from "../state/checkpoint";
+import { listSessionCheckpoints, mirrorCheckpointToGit, takeManualCheckpoint } from "../state/checkpoint";
 import { applyGc, applyMigration, formatGcReport, formatMigrationReport, planGc, planMigration } from "../state/gc";
 import { applyUndo, formatUndoPlan, planUndo, rewindBriefPath, writeRewindBrief } from "../state/undo";
 import { disableCheckpointSync, enableCheckpointSync, repoVisibility, syncStatus } from "../state/sync";
@@ -31,13 +31,15 @@ import { runLiveCommand } from "./live";
 import { positionalArgs } from "./args";
 import { cliUsage } from "./usage";
 import { loadPro, notInBuild } from "../tier";
+import { runBoardCommand, runBoardMutation } from "../board/cli";
 
 // An id prefix that matches more than one session is a question, not a crash:
 // print the candidates and stop. (Every command resolves ids through
 // findSession, so one handler covers all of them.)
 const reportFatal = (error: unknown): never => {
   if (error instanceof AmbiguousSessionIdError) console.error(error.message);
-  else console.error(error instanceof Error ? (error.stack ?? error.message) : String(error));
+  else if (error instanceof Error) console.error((error.stack ?? error.message) || "unknown error");
+  else console.error(String(error));
   process.exit(1);
 };
 process.on("uncaughtException", reportFatal);
@@ -63,7 +65,7 @@ if (cmd === "--help" || cmd === "-h" || rest.includes("--help") || rest.includes
 // Startup update warning (stderr, cache-only, never blocks). Skipped where it
 // would be noise or break a contract: install.sh greps `--version` stdout, and
 // `update` itself already talks to the release feed.
-if (!["version", "--version", "-v", "update", "skills", "reflex", "live", "bench", "__refresh-update-cache", undefined].includes(cmd)) {
+if (!["version", "--version", "-v", "update", "skills", "reflex", "live", "bench", "board", "note", "reserve", "release", "__refresh-update-cache", undefined].includes(cmd)) {
   maybeWarnUpdate();
 }
 
@@ -78,11 +80,11 @@ const fmtBytes = (n: number): string => {
  *  days stale on a machine with no watcher. Incremental import first (cheap:
  *  unchanged files are skipped). Skipped with a note when a watcher/UI holds
  *  the capture lock; its next tick covers freshness. */
-async function importForFreshness(): Promise<void> {
+async function importForFreshness(quiet = false): Promise<void> {
   const store = new CarafeStore();
   const lock = tryAcquireWatchLock(store.root);
   if (!lock) { console.error("note: capture is running elsewhere — using its most recent import"); return; }
-  try { await runImport({}); } finally { releaseWatchLock(lock); }
+  try { await runImport({ quiet }); } finally { releaseWatchLock(lock); }
 }
 
 function resolveSessionArg(id: string) {
@@ -107,7 +109,7 @@ function allowPush(cwd: string, opts: { publicOk?: boolean; yes?: boolean }): { 
 }
 
 function printCheckpointList(store: CarafeStore, d: any): void {
-  const rows = listCheckpoints(store, d.tool, d.sessionId);
+  const rows = listSessionCheckpoints(store, d);
   console.log(`seq · event time · files · size · git head`);
   for (const r of rows) {
     console.log(`${r.seq} · ${r.ts ?? "?"} · ${r.fileCount} · ${fmtBytes(r.totalBytes)} · ${r.gitHead ? r.gitHead.slice(0, 12) : "?"}`);
@@ -150,6 +152,16 @@ switch (cmd) {
       }
     }
     break;
+  case "board": {
+    process.exitCode = runBoardCommand({ cwd: flag("workspace"), since: flag("since"), json: has("json"), stats: has("stats") });
+    break;
+  }
+  case "note":
+  case "reserve":
+  case "release": {
+    process.exitCode = runBoardMutation(cmd, positional, { cwd: flag("workspace"), forValue: flag("for"), note: flag("note"), all: has("all") });
+    break;
+  }
   case "watch":
     await runWatch({ intervalMs: flag("interval") ? Number(flag("interval")) * 1000 : undefined, noWatchdog: has("no-watchdog") });
     break;
@@ -215,11 +227,21 @@ switch (cmd) {
     break;
   }
   case "handoff":
-    if (!positional[0]) { console.error(`usage: carafe handoff <id|latest|current> [--to LABEL] [--thinking] [--no-arm] [--live|--no-live] [--answers PATH] [--questions]`); process.exit(1); }
-    await importForFreshness();
-    // --live is the explicit per-run network override. Without it, only health
-    // hosts with stored human TTY permission may be contacted; git stays local.
-    await runHandoff(positional[0], { to: flag("to"), thinking: has("thinking"), noArm: has("no-arm"), live: has("live"), noLive: has("no-live"), answers: flag("answers"), questions: has("questions") });
+    if (!positional[0]) {
+      const message = "usage: carafe handoff <id|latest|current> [--to LABEL] [--thinking] [--no-arm] [--live|--no-live] [--answers PATH] [--questions] [--json]";
+      if (has("json")) { console.log(JSON.stringify({ error: message })); process.exit(1); }
+      console.error(message); process.exit(1);
+    }
+    try {
+      await importForFreshness(has("json"));
+      // --live is the explicit per-run network override. Without it, only health
+      // hosts with stored human TTY permission may be contacted; git stays local.
+      await runHandoff(positional[0], { to: flag("to"), thinking: has("thinking"), noArm: has("no-arm"), live: has("live"), noLive: has("no-live"), answers: flag("answers"), questions: has("questions"), json: has("json") });
+    } catch (error) {
+      if (!has("json")) throw error;
+      console.log(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }));
+      process.exitCode = 1;
+    }
     break;
   case "checkpoint": {
     if (!positional[0]) { console.error(`usage: carafe checkpoint <id|latest> [--list] [--push] [--remote origin] [--public-ok] [--yes]`); process.exit(1); }
@@ -279,7 +301,7 @@ switch (cmd) {
   }
   case "skills": {
     const sub = positional[0];
-    process.exitCode = runSkills(sub, { claude: has("claude"), codex: has("codex"), force: has("force") });
+    process.exitCode = runSkills(sub, { claude: has("claude"), codex: has("codex"), force: has("force"), onlyInstalled: has("only-installed") });
     break;
   }
   case "reflex": {
@@ -470,7 +492,7 @@ switch (cmd) {
     }
     { const { SearchIndex } = await import("../search/index"); const { CarafeStore } = await import("../format/store");
       const idx = new SearchIndex(new CarafeStore()); const r = idx.reindex({ force: has("force") }); idx.close();
-      console.log(`reindexed ${r.indexed} / ${r.total} sessions`); }
+      console.log(`reindexed ${r.indexed} / ${r.total} sessions${r.remaining ? ` (${r.remaining} remaining)` : ""}`); }
     break;
   case "start": {
     const agent = positional[0] ?? "claude";

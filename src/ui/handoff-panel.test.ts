@@ -55,6 +55,13 @@ describe("handoff panel markup", () => {
   test("the panel is rendered on click only — no passive-scroll DOM mutation", () => {
     expect(HTML).toContain('document.getElementById("go").onclick=()=>doHandoff(id);');
   });
+
+  test("shows list loading, honest missing metadata, and no misleading distill token count", () => {
+    expect(HTML).toContain('<div id="list"><div class="empty">loading…</div></div>');
+    expect(HTML).toContain('document.getElementById("list").innerHTML=\'<div class="empty">loading…</div>\';');
+    expect(HTML).toContain("(m.cwd?' · '+esc(m.cwd):'')+(m.branch?' · '+esc(m.branch):'')");
+    expect(HTML).not.toContain("fmt(Math.round(p.approxTokens||0))+' tokens");
+  });
 });
 
 /** The sidebar (`/api/sessions`) must hide exactly what `carafe list` hides —

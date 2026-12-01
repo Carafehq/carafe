@@ -21,6 +21,9 @@ export interface WatchStatus {
   indexFailed: number;
   /** sessions still queued for indexing (a young, debounced index does not count) */
   indexBacklog: number;
+  /** corpus sessions not yet represented by the global FTS index */
+  /** null until this watcher has completed its first global-search pass */
+  searchBacklog: number | null;
   lastCaptured: { tool: string; id: string; title: string | null; at: string } | null;
   lastIndexed: { tool: string; id: string; title: string | null; at: string } | null;
   /** the index build in progress; a big session takes minutes and must not read as a stall */
@@ -33,7 +36,7 @@ export function watchStatusPath(root: string): string {
 }
 
 export function newWatchStatus(intervalMs: number, nowIso = new Date().toISOString(), pid = process.pid): WatchStatus {
-  return { version: 1, pid, startedAt: nowIso, lastTickAt: nowIso, intervalMs, ticks: 0, filesImported: 0, indexed: 0, indexFailed: 0, indexBacklog: 0, lastCaptured: null, lastIndexed: null, busy: null, lastError: null };
+  return { version: 1, pid, startedAt: nowIso, lastTickAt: nowIso, intervalMs, ticks: 0, filesImported: 0, indexed: 0, indexFailed: 0, indexBacklog: 0, searchBacklog: null, lastCaptured: null, lastIndexed: null, busy: null, lastError: null };
 }
 
 export function writeWatchStatus(root: string, status: WatchStatus): void {
@@ -47,7 +50,7 @@ export function readWatchStatus(root: string): WatchStatus | null {
   try {
     const parsed = JSON.parse(readFileSync(watchStatusPath(root), "utf8")) as Partial<WatchStatus>;
     if (parsed.version !== 1 || typeof parsed.lastTickAt !== "string" || typeof parsed.indexBacklog !== "number") return null;
-    return parsed as WatchStatus;
+    return { ...parsed, searchBacklog: typeof parsed.searchBacklog === "number" ? parsed.searchBacklog : null } as WatchStatus;
   } catch { return null; }
 }
 

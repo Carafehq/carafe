@@ -3,7 +3,7 @@
  * carafe list / handoff selection now; carafe search (SQLite FTS) is Priority 3.
  */
 import { readdirSync, readFileSync, existsSync, statSync, realpathSync } from "fs";
-import { dirname, join, resolve } from "path";
+import { basename, dirname, join, resolve } from "path";
 import { callerHook, callerProcesses, writableTranscripts } from "./caller";
 import type { CarafeStore } from "../format/store";
 import type { SessionDistillate } from "../format/distillate";
@@ -34,6 +34,16 @@ export function isCarafeInternal(d: SessionDistillate): boolean {
     || t.startsWith("reply with exactly:"); // runner/CLI connectivity probes
 }
 
+export function isSuperseded(d: SessionDistillate): boolean {
+  return typeof d.supersededBy === "string" && d.supersededBy.length > 0;
+}
+
+/** The point at which this file's own work begins. Copied records retain their
+ * old timestamps, so a fork's ordinary startTs is not a useful peer boundary. */
+export function workStartTs(d: Pick<SessionDistillate, "forkAtTs" | "startTs">): string | null {
+  return d.forkAtTs ?? d.startTs ?? null;
+}
+
 /** A session with fewer events than this AND no surviving owner text is an
  *  aborted start, not work anyone would recognise in a picker. */
 export const STUB_EVENTS = 5;
@@ -49,9 +59,52 @@ export function activityTs(d: Pick<SessionDistillate, "lastActivityTs" | "endTs"
  *  two surfaces can never drift: Codex's own approval-reviewer runs, and
  *  aborted starts. Legacy distillates (no `hasUserText` yet, awaiting the
  *  backfill) are never hidden as stubs — absent is not "no user text". */
-export function isNoise(d: SessionDistillate): boolean {
+export function isNoise(d: SessionDistillate, store?: CarafeStore, seen = new Set<string>()): boolean {
   if (d.internal === true) return true;
-  return d.eventCount < STUB_EVENTS && d.hasUserText === false;
+  if (d.releasedAt) return true;
+  if (d.eventCount < STUB_EVENTS && d.hasUserText === false) return true;
+  if (!d.copyOf) return false;
+  if (!store) return true;
+  // A corrupt store can contain A→B→C→A. Pick one deterministic survivor
+  // for that cycle instead of recursively hiding every member.
+  const cycle = copyCycle(store, d.sessionId);
+  if (cycle?.includes(d.sessionId)) return d.sessionId !== cycle.slice().sort()[0];
+  const path = [...seen, d.sessionId];
+  const first = path.indexOf(d.sessionId);
+  if (first >= 0 && seen.has(d.sessionId)) {
+    const cycle = path.slice(first);
+    return d.sessionId !== cycle.slice().sort()[0];
+  }
+  if (seen.has(d.sessionId)) return true;
+  const nextSeen = new Set(seen); nextSeen.add(d.sessionId);
+  const source = readStoredSession(store, d.copyOf);
+  if (!source) return false;
+  return !isNoise(source, store, nextSeen);
+}
+
+function copyCycle(store: CarafeStore, start: string): string[] | null {
+  const chain: string[] = [];
+  const positions = new Map<string, number>();
+  let current: string | null = start;
+  while (current) {
+    const at = positions.get(current);
+    if (at !== undefined) return chain.slice(at);
+    positions.set(current, chain.length); chain.push(current);
+    const next = readStoredSession(store, current);
+    current = next?.copyOf ?? null;
+  }
+  return null;
+}
+
+export function readStoredSession(store: CarafeStore, id: string): SessionDistillate | null {
+  const base = join(store.root, "distillate");
+  let tools: string[] = [];
+  try { tools = readdirSync(base); } catch { return null; }
+  for (const tool of tools) {
+    const d = readDistillateFile(join(base, tool, id + ".json"));
+    if (d) return d;
+  }
+  return null;
 }
 
 /** Codex `sourceKind` values that mean "launched by another agent, not by a
@@ -80,7 +133,7 @@ export function listSessions(store: CarafeStore): SessionDistillate[] {
       if (!f.endsWith(".json")) continue;
       try {
         const d = JSON.parse(readFileSync(join(dir, f), "utf8")) as SessionDistillate;
-        if (!isCarafeInternal(d)) out.push(d);
+        if (!isCarafeInternal(d) && !isSuperseded(d)) out.push(d);
       } catch { /* skip */ }
     }
   }
@@ -90,6 +143,24 @@ export function listSessions(store: CarafeStore): SessionDistillate[] {
 
 function readDistillateFile(path: string): SessionDistillate | null {
   try { return JSON.parse(readFileSync(path, "utf8")) as SessionDistillate; } catch { return null; }
+}
+
+function resolveSuperseded(store: CarafeStore, d: SessionDistillate, seen = new Set<string>()): SessionDistillate {
+  if (!isSuperseded(d) || !d.supersededBy || seen.has(d.sessionId)) return d;
+  seen.add(d.sessionId);
+  const next = findSession(store, d.supersededBy);
+  if (!next) return d;
+  const stem = basename(d.sourcePath).match(/^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)\.jsonl(?:\.zst)?$/)?.[1];
+  const offset = next.pages?.find((page) => page.path === d.sourcePath || basename(page.path).replace(/\.zst$/, "").includes(`-${d.sessionId}.jsonl`))?.startSeq ?? 0;
+  const resolved = resolveSuperseded(store, next, seen);
+  return {
+    ...resolved,
+    legacySeqOffsets: {
+      ...(resolved.legacySeqOffsets ?? {}),
+      [d.sessionId]: offset,
+      ...(stem && stem !== d.sessionId ? { [stem]: offset } : {}),
+    },
+  };
 }
 
 /** Every stored id, as `<tool>/<id>` pairs — the search space for a prefix. */
@@ -118,7 +189,10 @@ export function findSession(store: CarafeStore, id: string): SessionDistillate |
   try { tools = readdirSync(base); } catch { return null; }
   for (const tool of tools) {
     const p = join(base, tool, id + ".json");
-    if (existsSync(p)) return readDistillateFile(p);
+    if (existsSync(p)) {
+      const found = readDistillateFile(p);
+      return found ? resolveSuperseded(store, found) : null;
+    }
   }
   if (id.length < MIN_ID_PREFIX) return null;
   const matches = storedIds(store).filter((entry) => entry.id.startsWith(id));
@@ -126,12 +200,26 @@ export function findSession(store: CarafeStore, id: string): SessionDistillate |
   const unique = [...new Set(matches.map((m) => m.id))];
   if (unique.length > 1) throw new AmbiguousSessionIdError(id, unique.sort());
   const first = matches[0]!;
-  return readDistillateFile(join(base, first.tool, first.id + ".json"));
+  const found = readDistillateFile(join(base, first.tool, first.id + ".json"));
+  return found ? resolveSuperseded(store, found) : null;
 }
 
 export function latestSession(store: CarafeStore, tool?: string): SessionDistillate | null {
   const all = listSessions(store).filter((d) => (tool ? d.tool === tool : true) && !d.sidechain);
-  return all[0] ?? null;
+  const visible = all.filter((d) => !isNoise(d, store));
+  // `current` is identity-based and does not use this picker. For `latest`, a
+  // newly opened pure copy must still resolve while its transcript is live;
+  // source mtime is the only local signal because copied records retain old ts.
+  const liveCopies = all.filter((d) => d.copyOf && !d.releasedAt && (() => {
+    try { return statSync(d.sourcePath).mtimeMs >= statSync(readStoredSession(store, d.copyOf!)?.sourcePath ?? "").mtimeMs; }
+    catch { return false; }
+  })());
+  return [...visible, ...liveCopies].sort((a, b) => {
+    const activity = (activityTs(b) ?? "").localeCompare(activityTs(a) ?? "");
+    if (activity) return activity;
+    const mt = (x: SessionDistillate) => { try { return statSync(x.sourcePath).mtimeMs; } catch { return 0; } };
+    return mt(b) - mt(a);
+  })[0] ?? null;
 }
 
 export interface CurrentSessionOpts {
@@ -199,6 +287,10 @@ export interface Hierarchy {
   sessions: SessionDistillate[];
   parentOf: Record<string, string>;
   childrenOf: Record<string, SessionDistillate[]>;
+  /** Reverse handoff links, derived from the distillates loaded for this list. */
+  continuedBy: Record<string, SessionDistillate[]>;
+  /** Reverse fork links, including links from rows hidden by default. */
+  forksOf: Record<string, SessionDistillate[]>;
   /** codex_exec sessions with no matched parent — spawned by definition (session_meta
    *  originator), parent unknown. Hidden from top-level by default. */
   orphanSpawns: Record<string, true>;
@@ -211,6 +303,23 @@ export function listWithHierarchy(store: CarafeStore): Hierarchy {
   const spawners = sessions.filter((s) => s.codexCalls && s.codexCalls.length && s.tool !== "codex");
   const parentOf: Record<string, string> = {};
   const childrenOf: Record<string, SessionDistillate[]> = {};
+  const continuedBy: Record<string, SessionDistillate[]> = {};
+  const forksOf: Record<string, SessionDistillate[]> = {};
+  const knownIds = new Set(sessions.map((s) => s.sessionId));
+  for (const session of sessions) {
+    // An unresolved raw id must never create a reverse link by coincidence.
+    // Legacy records without the marker are treated as resolved for
+    // compatibility; current imports always write the explicit boolean.
+    if (!session.handoffSourceId || session.handoffSourceResolved === false) continue;
+    // Self-links are a single stored relation, not a traversal instruction;
+    // keeping them here preserves the literal reverse relation without ever
+    // recursing through it.
+    if (!knownIds.has(session.handoffSourceId)) continue;
+    (continuedBy[session.handoffSourceId] ??= []).push(session);
+  }
+  for (const session of sessions) {
+    if (session.forkOf && knownIds.has(session.forkOf)) (forksOf[session.forkOf] ??= []).push(session);
+  }
   for (const c of sessions) {
     if (c.tool !== "codex" || !c.startTs) continue;
     const ct = Date.parse(c.startTs);
@@ -233,7 +342,7 @@ export function listWithHierarchy(store: CarafeStore): Hierarchy {
   for (const s of sessions) {
     if (s.tool === "codex" && !parentOf[s.sessionId] && s.originator === "codex_exec") orphanSpawns[s.sessionId] = true;
   }
-  return { sessions, parentOf, childrenOf, orphanSpawns };
+  return { sessions, parentOf, childrenOf, continuedBy, forksOf, orphanSpawns };
 }
 
 /**
@@ -332,7 +441,7 @@ export const SIBLING_MAX = 12;
 const isHelper = (d: SessionDistillate): boolean => d.sessionId.startsWith("agent-") || d.sidechain === true;
 
 function overlaps(a: SessionDistillate, b: { startMs: number; endMs: number }): boolean {
-  const start = Date.parse(a.startTs ?? a.endTs ?? "");
+  const start = Date.parse(workStartTs(a) ?? a.endTs ?? "");
   const end = Date.parse(a.endTs ?? a.startTs ?? "");
   if (!Number.isFinite(start) || !Number.isFinite(end)) return false;
   return end >= b.startMs && start <= b.endMs;
@@ -360,7 +469,7 @@ export function helperSessionsOf(
   childIds?: Set<string>,
 ): SessionDistillate[] {
   const window = {
-    startMs: Date.parse(d.startTs ?? d.endTs ?? ""),
+    startMs: Date.parse(workStartTs(d) ?? d.endTs ?? ""),
     endMs: Date.parse(d.endTs ?? d.startTs ?? ""),
   };
   if (!Number.isFinite(window.startMs) || !Number.isFinite(window.endMs)) return [];
@@ -392,7 +501,7 @@ export function siblingSessions(store: CarafeStore, d: SessionDistillate, all = 
   // it worked.
   const keys = new Set([workspaceKey(d.cwd), ...extraKeys].filter((key): key is string => !!key && !isExcludedWorkspace(key)));
   if (!keys.size) return [];
-  const endMs = Date.parse(d.endTs ?? d.startTs ?? "");
+  const endMs = Date.parse(d.endTs ?? workStartTs(d) ?? "");
   if (!Number.isFinite(endMs)) return [];
   const window = { startMs: endMs - SIBLING_WINDOW_MS, endMs };
   const inWorkspace = all.filter((s) => {
@@ -406,24 +515,24 @@ export function siblingSessions(store: CarafeStore, d: SessionDistillate, all = 
   for (const s of principals) {
     rows.set(s.sessionId, {
       sessionId: s.sessionId, tool: s.tool, title: s.title ?? null,
-      startTs: s.startTs ?? null, endTs: s.endTs ?? null, eventCount: s.eventCount, cwd: s.cwd ?? null, helpers: 0, topFiles: [],
+      startTs: workStartTs(s), endTs: s.endTs ?? null, eventCount: s.eventCount, cwd: s.cwd ?? null, helpers: 0, topFiles: [],
     });
   }
   // A helper belongs to the principal it ran inside: same cwd, overlapping time,
   // nearest start. One that ran inside THIS session is already accounted for.
   const hosts = [d, ...principals];
   for (const helper of helpers) {
-    const helperStart = Date.parse(helper.startTs ?? helper.endTs ?? "");
+    const helperStart = Date.parse(workStartTs(helper) ?? helper.endTs ?? "");
     const host = hosts
       .filter((candidate) => candidate.cwd === helper.cwd && overlaps(helper, {
-        startMs: Date.parse(candidate.startTs ?? candidate.endTs ?? ""),
-        endMs: Date.parse(candidate.endTs ?? candidate.startTs ?? ""),
+        startMs: Date.parse(workStartTs(candidate) ?? candidate.endTs ?? ""),
+        endMs: Date.parse(candidate.endTs ?? workStartTs(candidate) ?? ""),
       }))
       .sort((a, b) => Math.abs(Date.parse(a.startTs ?? "") - helperStart) - Math.abs(Date.parse(b.startTs ?? "") - helperStart))[0];
     if (!host) {
       rows.set(helper.sessionId, {
         sessionId: helper.sessionId, tool: helper.tool, title: helper.title ?? null,
-        startTs: helper.startTs ?? null, endTs: helper.endTs ?? null, eventCount: helper.eventCount, cwd: helper.cwd ?? null, helpers: 0, topFiles: [],
+      startTs: workStartTs(helper), endTs: helper.endTs ?? null, eventCount: helper.eventCount, cwd: helper.cwd ?? null, helpers: 0, topFiles: [],
       });
       continue;
     }

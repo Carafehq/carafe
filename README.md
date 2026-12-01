@@ -18,6 +18,7 @@ Everything carafe does, in the menu bar app and the agent skill too, is a `caraf
 | `carafe key-moments <id>` | The decisions, dead ends and breakthroughs of a session, with a copyable resume block |
 | `carafe ask <id> --file F` / `--failed` | Which chapters touched a file, what failed, which commands ran |
 | `carafe handoff <id\|latest\|current>` | Write a self-contained Markdown handoff and print the line to paste into the next agent |
+| `carafe handoff <id\|latest\|current> --json` | Write a handoff and print one machine-readable JSON object |
 | `carafe handoff current --questions` | The seven questions the outgoing agent answers first, and where to save them |
 | `carafe ui` | The local browser UI: search, sessions, replay, hand off |
 | `carafe checkpoint <id>` / `carafe undo <id> --to-seq N` | Snapshot a worktree, or restore files to an earlier point (plan first, `--apply` to do it) |
@@ -79,6 +80,16 @@ Carafe reads the structured session files these tools already write. Source
 session files are never modified. Prompt reflex hooks are optional; enable them
 with `carafe reflex install` and follow its tool-specific trust instructions.
 
+## Working in parallel
+
+When several sessions use one repository, `carafe board` shows observed activity,
+soft reservations, and notes kept locally under `~/.carafe`. Run it before editing,
+reserve the area with `carafe reserve src/payments/`, and leave a short
+`carafe note "..."` when you stop; release it with `carafe release src/payments/`.
+`carafe reflex install` enables prompt warnings for both tools and the Claude Code
+Edit/Write/MultiEdit warning guard. Warnings are advisory and never deny an edit;
+Codex has no equivalent edit guard.
+
 ## Privacy
 
 Carafe is local-first. It never uploads your session data. Capture, indexing,
@@ -98,6 +109,11 @@ feed. Project health checks run only with explicit consent for that project.
 `carafe list` lists captured sessions; `carafe search <query>` finds past work.
 `carafe ui` opens the local switcher and replay view. To hand off, use **Hand Off →
 From Claude Code / From Codex → session** in the menu bar, or run `carafe handoff <session-id>`.
+
+```sh
+claude -p "…"                       # work in Claude Code
+codex exec "$(carafe handoff latest --json | jq -r .continue)"
+```
 The result is a self-contained Markdown file; paste the copied
 `Read <path> and continue the work` into any agent that can read files (Claude Code,
 Codex, Cursor, Devin, …). Handoffs are deterministic and secret-redacted,

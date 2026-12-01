@@ -159,6 +159,12 @@ function chapterCandidate(row: Record<string, unknown>, specificity: number, ent
   return { kind: "chapter", seq: Number(row.startSeq), endSeq: Number(row.endSeq), chapterIdx: Number(row.chapterIdx), excerpt: excerpt(sourceExcerpt ?? String(row.excerpt ?? row.branch ?? row.cwd ?? "chapter")), address: `carafe chapters ${session.sessionId} --chapter ${Number(row.chapterIdx)}`, specificity, entity, sessionId: session.sessionId, sessionKey: `${session.tool}\0${session.sessionId}`, tool: session.tool };
 }
 
+/** Failed runs for a command entity, with rowid as the final same-seq tie-break. */
+export function failedCommandRuns(db: Database, family: string): Array<Record<string, unknown>> {
+  return db.query(`SELECT r.seq, r.rowid AS rowid, r.command, r.chapter_idx AS chapterIdx, r.excerpt, c.start_seq AS startSeq, c.end_seq AS endSeq
+    FROM runs r JOIN chapters c ON c.idx = r.chapter_idx WHERE r.ok = 0 AND lower(r.family) = lower($family) ORDER BY r.chapter_idx DESC, r.seq, r.rowid`).all({ $family: family }) as Array<Record<string, unknown>>;
+}
+
 function resolveEntities(db: Database, entities: Entity[], session: SessionDistillate): Candidate[] {
   const candidates: Candidate[] = [];
   for (const entity of entities) {
@@ -179,15 +185,14 @@ function resolveEntities(db: Database, entities: Entity[], session: SessionDisti
       }
     } else if (entity.kind === "error") {
       const runs = db.query(`SELECT r.excerpt, c.idx AS chapterIdx, c.start_seq AS startSeq, c.end_seq AS endSeq
-        FROM runs r JOIN chapters c ON c.idx = r.chapter_idx WHERE r.ok = 0 AND lower(r.excerpt) LIKE lower($match) ORDER BY r.seq DESC`).all({ $match: `%${entity.value}%` }) as Array<Record<string, unknown>>;
+        FROM runs r JOIN chapters c ON c.idx = r.chapter_idx WHERE r.ok = 0 AND lower(r.excerpt) LIKE lower($match) ORDER BY r.seq DESC, r.rowid DESC`).all({ $match: `%${entity.value}%` }) as Array<Record<string, unknown>>;
       for (const run of runs) {
         candidates.push(chapterCandidate(run, 2, entity.value, session));
         const moments = db.query(`SELECT seq, end_seq AS endSeq, kind, chapter_idx AS chapterIdx, text, note FROM moments WHERE kind = 'breakthrough' AND chapter_idx = $chapter`).all({ $chapter: Number(run.chapterIdx) }) as Array<Record<string, unknown>>;
         for (const row of moments) { const candidate = momentCandidate(row, 2, entity.value, session); if (candidate) candidates.push(candidate); }
       }
     } else if (entity.kind === "command") {
-      const failed = db.query(`SELECT r.seq, r.chapter_idx AS chapterIdx, r.excerpt, c.start_seq AS startSeq, c.end_seq AS endSeq
-        FROM runs r JOIN chapters c ON c.idx = r.chapter_idx WHERE r.ok = 0 AND lower(r.family) = lower($family) ORDER BY r.chapter_idx DESC, r.seq`).all({ $family: entity.value }) as Array<Record<string, unknown>>;
+      const failed = failedCommandRuns(db, entity.value);
       if (failed.length) {
         const chapters = unique(failed.map((row) => Number(row.chapterIdx)));
         let foundDeadend = false;

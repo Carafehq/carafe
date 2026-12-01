@@ -5,6 +5,8 @@
  */
 import type { CarafeEvent } from "../format/events";
 import { redactText, mergeHits } from "../redact/basic";
+import { isAbsolute, relative } from "path";
+import { CODEX_INJECTED_RE, codexMessageText, codexRenderedRole, codexResultText, codexTwins, type CodexTwins } from "../adapters/codex";
 
 export const RESULT_CAP = 2000;
 /** The last turns of a handoff are where the next agent starts working: the
@@ -22,6 +24,42 @@ export interface PieceOpts {
 /** Where a clipped piece can be read in full. */
 export interface PieceRef { sessionId: string; seq: number }
 
+const CODEX_IMAGE_RE = /<image\b[^>]*\/\s*>|<image\b[^>]*>[\s\S]*?<\/image\s*>/gi;
+
+function stripCodexImages(text: string): { text: string; hadImage: boolean } {
+  let hadImage = false;
+  const stripped = text.replace(CODEX_IMAGE_RE, () => {
+    hadImage = true;
+    return "\n";
+  });
+  return { text: stripped, hadImage };
+}
+
+/** Strip the Codex attachment wrapper for owner-facing summaries. The raw
+ * wrapper remains in the verbatim trace. */
+export function ownerFacingText(text: string): string {
+  const stripped = stripCodexImages(text.replace(/^\*\*(?:user|assistant):\*\*\s*/i, ""));
+  const body = stripped.text.trim();
+  const request = /(?:^|\n)\s*#*\s*My request(?: for Codex)?\s*:\s*/i.exec(body);
+  if (request) {
+    const words = body.slice(request.index + request[0].length).trim();
+    return words || (stripped.hadImage ? "(attached a screenshot)" : "");
+  }
+  if (!/(?:^|\n)\s*#*\s*Files (?:mentioned|pasted) by the user\s*:/i.test(body)) {
+    return body || (stripped.hadImage ? "(attached a screenshot)" : "");
+  }
+  if (/\bscreenshot\b|\bimage attachment\s*:\s*true\b/i.test(body)) return "(attached a screenshot)";
+  const quoted = body.match(/(?:^|\n)\s*(?:#{1,6}\s+)?["“]([^"”\n]+)["”]\s*:/);
+  const heading = [...body.matchAll(/(?:^|\n)\s*#{1,6}\s+(.+?)\s*(?:\n|$)/g)]
+    .map((match) => match[1]?.trim() ?? "")
+    .find((title) => !/^Files (?:mentioned|pasted) by the user\s*:/i.test(title) && !/^My request(?: for Codex)?\s*:/i.test(title));
+  const title = (quoted?.[1] ?? heading?.[1] ?? "file")
+    .replace(/\s*:\s*\/.*$/, "")
+    .replace(/^['"“]|['"”]$/g, "")
+    .replace(/\s+/g, " ").trim();
+  return `(pasted a file: ${title || "file"})`;
+}
+
 /** A truncation marker is only useful if following it works: name the session
  *  and the seq, and the exact flag that lifts the cap. */
 export function clip(s: string, cap: number = RESULT_CAP, ref?: PieceRef): string {
@@ -30,7 +68,11 @@ export function clip(s: string, cap: number = RESULT_CAP, ref?: PieceRef): strin
   return s.slice(0, cap) + `\n    […${(s.length - cap).toLocaleString()} more chars — ${where}]`;
 }
 
-const asText = (v: unknown): string => (typeof v === "string" ? v : v == null ? "" : JSON.stringify(v));
+const asText = (v: unknown): string => {
+  if (typeof v === "string") return v;
+  if (Array.isArray(v)) return v.map((part) => typeof part === "string" ? part : typeof (part as any)?.text === "string" ? (part as any).text : asText(part)).join("\n");
+  return v == null ? "" : JSON.stringify(v);
+};
 
 /** CC injects system content as user-typed events; a faithful trace must not
  *  attribute it to the human. Detect via isMeta flag + well-known markers. */
@@ -41,7 +83,7 @@ function isSystemInjected(raw: any, text: string): boolean {
   return SYSTEM_MARKERS.some((m) => t.startsWith(m));
 }
 
-function rawPieces(ev: CarafeEvent, opts: PieceOpts): string[] {
+function rawPieces(ev: CarafeEvent, opts: PieceOpts, twins: CodexTwins): string[] {
   const out: string[] = [];
   const raw: any = ev.raw;
   const ref: PieceRef = { sessionId: ev.sessionId, seq: ev.seq };
@@ -72,34 +114,47 @@ function rawPieces(ev: CarafeEvent, opts: PieceOpts): string[] {
     return out;
   }
   const p = raw?.payload ?? {};
+  if (ev.tool === "codex") {
+    const role = codexRenderedRole(raw, twins);
+    if (role) {
+      const text = codexMessageText(raw).trim();
+      if (role === "system") out.push(`**system:** ${text}`);
+      else out.push(`**${role}:** ${text}`);
+      return out;
+    }
+    // A response_item twin is intentionally silent; its event_msg copy below
+    // is the canonical rendering. Other response_item records use kind.
+    if (raw?.type === "response_item" && p.type === "message") return out;
+  }
   switch (ev.kind) {
-    case "user": if ((p.message ?? "").trim()) out.push(`**user:** ${String(p.message).trim()}`); break;
+    case "user": {
+      const text = typeof p.message === "string" ? p.message : "";
+      if (String(text).trim()) {
+        const clean = String(text).trim();
+        out.push(CODEX_INJECTED_RE.test(clean) ? `**system:** ${clean}` : `**user:** ${clean}`);
+      }
+      break;
+    }
     case "assistant": {
-      const txt = typeof p.message === "string" ? p.message
+      const txt = ev.tool === "codex" ? codexMessageText(raw) : typeof p.message === "string" ? p.message
         : Array.isArray(p.content) ? p.content.map((x: any) => x?.text ?? "").join("") : asText(p.content ?? p.text);
       if (!txt.trim()) break;
-      // Codex logs the model's INPUT as response_item messages too: role "developer"
-      // carries harness instructions, and role "user" repeats the user's prompt (the
-      // event_msg user_message already renders it) or wraps context in tags. Neither
-      // is the assistant speaking, and rendering them as such makes the user's own
-      // words look like the assistant's proposal.
-      if (p.role === "developer") { out.push(`**system:** ${txt.trim()}`); break; }
-      if (p.role === "user") { if (txt.trimStart().startsWith("<")) out.push(`**system:** ${txt.trim()}`); break; }
       out.push(`**assistant:** ${txt.trim()}`);
       break;
     }
     case "reasoning": if (opts.includeThinking) { const t = asText(p.summary ?? p.text); if (t.trim()) out.push(`_(thinking)_ ${clip(t, 1200, ref)}`); }
       break;
     case "tool_use": out.push(`→ **${p.name ?? "tool"}** ${clip(asText(p.arguments ?? p.input), 400, ref)}`); break;
-    case "tool_result": out.push(`  ⤷ ${clip(asText(p.output ?? p.result ?? p.content), resultCap, ref)}`); break;
+    case "tool_result": out.push(`  ⤷ ${clip(ev.tool === "codex" ? codexResultText(raw) : asText(p.output ?? p.result ?? p.content), resultCap, ref)}`); break;
   }
   return out;
 }
 
 /** Extract + redact pieces for every event, one pass. */
 export function extractPieces(events: CarafeEvent[], opts: PieceOpts, hits: Record<string, number>): EventPieces[] {
+  const twins = codexTwins(events.filter((event) => event.tool === "codex").map((event) => event.raw));
   return events.map((ev) => {
-    const lines = rawPieces(ev, opts).map((l) => {
+    const lines = rawPieces(ev, opts, twins).map((l) => {
       const r = redactText(l);
       mergeHits(hits, r.hits);
       return r.text;
@@ -111,23 +166,29 @@ export function extractPieces(events: CarafeEvent[], opts: PieceOpts, hits: Reco
 /** First meaningful line of a user event, for map/directory entries. */
 export function firstLineOf(p: EventPieces): string {
   const l = p.lines[0] ?? "";
-  return l.replace(/^\*\*[a-z]+:\*\*\s*/i, "").split("\n")[0]!.slice(0, 90);
+  return ownerFacingText(l).split("\n")[0]!.slice(0, 90);
 }
 
 /** Deterministic file-path extraction from a tool_use event (CC + Codex). */
-export function filesOf(ev: CarafeEvent): string[] {
+export function filesOf(ev: CarafeEvent, cwd?: string | number): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   const add = (path: string): void => {
-    if (!path || seen.has(path)) return;
-    seen.add(path);
-    out.push(path);
+    if (!path) return;
+    const base = typeof cwd === "string" ? cwd : undefined;
+    const normalized = base && isAbsolute(path) && isAbsolute(base) ? relative(base, path).replaceAll("\\", "/") || "." : path;
+    if (seen.has(normalized)) return;
+    seen.add(normalized);
+    out.push(normalized);
   };
+  const decodeJs = (text: string): string => text
+    .replace(/\\n/g, "\n").replace(/\\r/g, "\r").replace(/\\t/g, "\t").replace(/\\"/g, '"').replace(/\\'/g, "'").replace(/\\\\/g, "\\");
   const scanPatch = (patch: string): void => {
-    if (!patch.includes("*** Begin Patch")) return;
+    const source = decodeJs(patch);
+    if (!source.includes("*** Begin Patch")) return;
     const re = /^\*\*\* (?:Update File|Add File|Delete File|Move to):\s*(.+?)\s*$/gm;
     let match: RegExpExecArray | null;
-    while ((match = re.exec(patch)) !== null) add(match[1] ?? "");
+    while ((match = re.exec(source)) !== null) add(match[1] ?? "");
   };
   const scanCommand = (command: string): void => {
     const commandRe = /(?:^|[;&|]\s*|\n)\s*(?:sudo\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:sed|cat|head|tail|rg|grep)\b([^;&|\n]*)/gim;
@@ -149,11 +210,25 @@ export function filesOf(ev: CarafeEvent): string[] {
       }
     }
   };
+  const scanExecProgram = (program: string): void => {
+    const source = decodeJs(program);
+    scanPatch(source);
+    const commandRe = /tools\.exec_command\(\s*\{[\s\S]*?\bcmd\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)/g;
+    let match: RegExpExecArray | null;
+    while ((match = commandRe.exec(source)) !== null) {
+      const literal = match[1] ?? "";
+      const command = literal.startsWith('"') ? (() => { try { return JSON.parse(literal) as string; } catch { return decodeJs(literal.slice(1, -1)); } })() : decodeJs(literal.slice(1, -1));
+      scanCommand(command);
+    }
+  };
   const scan = (input: any): void => {
     if (!input || typeof input !== "object") return;
     if (typeof input.file_path === "string") add(input.file_path);
     if (typeof input.path === "string") add(input.path);
-    if (typeof input.input === "string") scanPatch(input.input);
+    if (typeof input.input === "string") {
+      scanPatch(input.input);
+      if (input.name === "exec") scanExecProgram(input.input);
+    }
     if (typeof input.patch === "string") scanPatch(input.patch);
     const command = input.cmd ?? input.command;
     if (typeof command === "string") scanCommand(command);
@@ -169,9 +244,9 @@ export function filesOf(ev: CarafeEvent): string[] {
     if (typeof args === "string") {
       const rawArguments = args;
       try { args = JSON.parse(args); } catch { args = null; }
-      if (typeof args === "string") scanPatch(args);
+      if (typeof args === "string") { scanPatch(args); scanExecProgram(args); }
       else scan(args);
-      if (rawArguments.includes("*** Begin Patch")) scanPatch(rawArguments);
+      if (rawArguments.includes("*** Begin Patch") || rawArguments.includes("tools.exec_command")) scanExecProgram(rawArguments);
     } else scan(args);
   }
   return out;

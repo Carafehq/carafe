@@ -18,8 +18,11 @@ import { codexNamesFingerprint, refreshCodexNames, sameFingerprint, type FileFin
 import { enterStage, newHeartbeat, writeHeartbeat, type CatchUpSummary, type HeartbeatStage, type WatchHeartbeat } from "./watch-heartbeat";
 import { displayFolder, ProtectedFolderGate, setProtectedFolderGate } from "../state/protected-folders";
 import type { SessionDistillate } from "../format/distillate";
+import { readSession } from "../format/sessions";
 import { backfillTitles } from "./reindex-titles";
 import { backfillUsage } from "./reindex-usage";
+import { processStartedAtMs, startupLog } from "./startup";
+import { SEARCH_MAX_MS_PER_TICK, SEARCH_MAX_SESSIONS_PER_TICK, SearchIndex } from "../search/index";
 
 /** Retention runs on a clock, not on activity: the sessions that waste the most
  *  space are exactly the ones that have ENDED and will never snapshot again. */
@@ -42,6 +45,8 @@ const INDEX_PER_TICK = 3;
 const INDEX_MAX_TICK_MS = 5_000;
 export const WATCHDOG_CHECK_MS = 30_000;
 const FIRST_IMPORT_HEARTBEAT_MS = 10_000;
+
+
 
 export class Watchdog {
   private lastProgressAt: number;
@@ -141,6 +146,11 @@ export class WatchCycle {
   private readonly error: (m: string) => void;
   private readonly importFn: typeof runImport;
   private deferred: ChangedSession[] = [];
+  /** Sessions whose last index build failed, keyed `tool\0id` → when. A
+   * failed session is retried on its next source change after one rebuild
+   * interval, or by the startup backfill plan if it still qualifies. A session
+   * that stops changing is not retried by this process. */
+  private indexFailedAt = new Map<string, number>();
   private snapshots: DeferredSnapshot[] = [];
   private steps: CatchUpStep[] = [];
   private catchUpSince: number | null = null;
@@ -152,6 +162,12 @@ export class WatchCycle {
   private readonly unreadable = new Set<string>();
   private readonly usageUnreadable = new Set<string>();
   private indexBacklog = 0;
+  private searchIndex: SearchIndex | null = null;
+
+  private indexIsCooling(session: { tool: string; id: string }): boolean {
+    const failedAt = this.indexFailedAt.get(`${session.tool}\0${session.id}`);
+    return failedAt != null && this.now() - failedAt < DEFAULT_REBUILD_INTERVAL_MS;
+  }
 
   constructor(private readonly deps: WatchCycleDeps) {
     this.now = deps.now ?? Date.now;
@@ -203,6 +219,7 @@ export class WatchCycle {
     this.namesFingerprint = codexNamesFingerprint();
     const first = await this.importFn({
       quiet: true,
+      compressed: "bounded",
       snapshot: "defer",
       onStage: (stage) => { onStage?.(stage); this.deps.progress(); this.deps.beat("first import", stage); },
     });
@@ -269,14 +286,15 @@ export class WatchCycle {
         rebuildIndexCatalog(store);
       } else {
         const plan = planSessionIndexBackfill(store);
+        const candidates = plan.candidates.filter((session) => !this.indexIsCooling({ tool: session.tool, id: session.sessionId }));
         const seen = new Set(this.deferred.map((s) => `${s.tool}\0${s.id}`));
-        for (const session of plan.candidates) {
+        for (const session of candidates) {
           const key = `${session.tool}\0${session.sessionId}`;
           if (!seen.has(key)) { seen.add(key); this.deferred.push({ tool: session.tool, id: session.sessionId }); }
         }
         this.indexBacklog = this.deferred.length;
         this.log(
-          `index backfill: ${plan.candidates.length} session(s) queued, ≤ ${INDEX_PER_TICK} per tick ` +
+          `index backfill: ${candidates.length} session(s) queued, ≤ ${INDEX_PER_TICK} per tick ` +
           `(${plan.skippedFresh} already fresh, ${plan.skippedCapped} beyond the ${BACKFILL_DEFAULTS.perCwd} newest per directory, ` +
           `${plan.skippedFiltered} older than ${BACKFILL_DEFAULTS.sinceDays} days, ${plan.skippedSmall} under ${BACKFILL_DEFAULTS.minEvents} events)`,
         );
@@ -292,7 +310,7 @@ export class WatchCycle {
     status.ticks++;
     this.deps.beat("tick");
     let r: ImportResult;
-    try { r = await this.importFn({ quiet: true, snapshot: true }); }
+    try { r = await this.importFn({ quiet: true, compressed: "bounded", snapshot: true, relations: "bounded" }); }
     catch (e) {
       this.error(`capture error (will retry): ${(e as Error).message}`);
       status.lastError = (e as Error).message.slice(0, 200);
@@ -331,7 +349,7 @@ export class WatchCycle {
       // Newest sessions first (live work before the backlog); a stale index
       // younger than five minutes waits, so an active session is not rebuilt
       // on every tick.
-      const refreshed = refreshSessionIndexes(store, [...r.changedSessions, ...this.deferred], {
+      const refreshed = refreshSessionIndexes(store, [...r.changedSessions, ...this.deferred].filter((session) => !this.indexIsCooling(session)), {
         maxPerTick: INDEX_PER_TICK, minEvents: BACKFILL_DEFAULTS.minEvents, maxTickMs: INDEX_MAX_TICK_MS, minRebuildIntervalMs: DEFAULT_REBUILD_INTERVAL_MS,
         nowMs: this.now(),
         // A giant session indexes for minutes: say so before starting, so status
@@ -345,12 +363,14 @@ export class WatchCycle {
       status.busy = null;
       this.deferred = refreshed.deferred;
       for (const indexed of refreshed.built) {
+        this.indexFailedAt.delete(`${indexed.tool}\0${indexed.id}`);
         this.log(`indexed ${indexed.tool} ${(indexed.title ?? indexed.id).slice(0, 64)} · ${indexed.elapsedMs.toFixed(0)}ms`);
         status.indexed++;
         status.lastIndexed = { tool: indexed.tool, id: indexed.id, title: indexed.title, at: new Date(this.now()).toISOString() };
       }
       for (const failure of refreshed.failed) {
-        this.error(`index failed ${failure.tool} ${failure.id}: ${failure.error} (skipped; \`carafe index ${failure.id} --rebuild\` to retry)`);
+        this.indexFailedAt.set(`${failure.tool}\0${failure.id}`, this.now());
+        this.error(`index failed ${failure.tool} ${failure.id}: ${failure.error} (skipped; retried after ${Math.round(DEFAULT_REBUILD_INTERVAL_MS / 60_000)} min once the session changes; \`carafe index ${failure.id} --rebuild\` retries now)`);
         status.indexFailed++;
       }
       const backlog = Math.max(0, this.deferred.length - refreshed.skippedYoung);
@@ -365,6 +385,22 @@ export class WatchCycle {
       this.deferred = [...this.deferred, ...r.changedSessions];
       this.error(`index error (capture continues): ${(error as Error).message}`);
       status.lastError = `index: ${(error as Error).message.slice(0, 190)}`;
+    }
+    try {
+      // Global FTS is deliberately independent from the per-session reflex
+      // indexes. It gets a small, newest-first slice after capture and session
+      // indexing, so a large corpus can never monopolize a watcher tick.
+      this.searchIndex ??= new SearchIndex(store);
+      const search = this.searchIndex.reindex({
+        maxSessions: SEARCH_MAX_SESSIONS_PER_TICK,
+        maxMs: SEARCH_MAX_MS_PER_TICK,
+        now: this.now,
+      });
+      if (search.fallbackDeletes > 0) this.log(`search index fallback deletes: ${search.fallbackDeletes}`);
+      status.searchBacklog = search.remaining;
+    } catch (error) {
+      this.error(`search index error (capture continues): ${(error as Error).message}`);
+      status.lastError = `search: ${(error as Error).message.slice(0, 190)}`;
     }
     this.runCatchUpStep(store);
     this.backfillTick();
@@ -438,11 +474,14 @@ export async function runWatch(opts: { intervalMs?: number; noWatchdog?: boolean
   const root = new CarafeStore().root;
   try { lock = acquireWatchLock(root); }
   catch (error) { console.error((error as Error).message); process.exit(1); }
+  // Handlers go in before anything else runs, so a stop that arrives right
+  // after the lock is taken still releases it.
   let running = true;
   const stop = () => { running = false; process.exit(0); };
   process.once("exit", () => releaseWatchLock(lock));
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
+  startupLog(`lock acquired (${Math.max(0, Math.round(Date.now() - processStartedAtMs))}ms since process start)`);
 
   console.log(`carafe watch — capturing every ${interval / 1000}s (ctrl-c to stop)`);
   // The heartbeat is for a reader OUTSIDE this process (the menu bar app via
@@ -500,7 +539,11 @@ export async function runWatch(opts: { intervalMs?: number; noWatchdog?: boolean
   // Every stage the first import enters is progress: a slow first import on a
   // loaded machine is not a hung one (only a single stage that stays silent
   // past the threshold is).
-  await cycle.firstImport((stage) => heartbeat.enter(stage));
+  const firstImportStartedAt = Date.now();
+  startupLog("first import started");
+  const first = await cycle.firstImport((stage) => heartbeat.enter(stage));
+  startupLog(`first import finished (${first.changedSessions.length} sessions, ${Math.max(0, Date.now() - firstImportStartedAt)}ms)`);
+  startupLog("first tick");
   clearInterval(heartbeatTimer);
 
   while (running) {

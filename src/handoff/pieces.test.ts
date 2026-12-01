@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { CarafeEvent } from "../format/events";
 import { extractPieces, filesOf } from "./pieces";
+import { toolRuns } from "../keymoments/signals";
 
 function event(tool: string, kind: string, raw: unknown): CarafeEvent {
   return { ts: null, tool, sessionId: "pieces-test", seq: 1, kind, raw };
@@ -60,5 +61,25 @@ describe("handoff pieces", () => {
       payload: { name: "exec_command", arguments: JSON.stringify({ cmd: "cat https://example.com/src/worker.ts" }) },
     });
     expect(filesOf(ev)).toEqual([]);
+  });
+
+  test("extracts files and shell commands from a Codex custom exec program", () => {
+    const program = [
+      'const patch = "*** Begin Patch\\n*** Update File: /work/repo/src/a.ts\\n*** Add File: /work/repo/src/b.ts\\n*** End Patch";',
+      'await tools.apply_patch(patch);',
+      'await tools.exec_command({cmd: "bun test src/a.test.ts", workdir: "/work/repo"});',
+    ].join("\n");
+    const ev = event("codex", "tool_use", { payload: { type: "custom_tool_call", name: "exec", input: program, call_id: "call-1" } });
+    expect(filesOf(ev, "/work/repo")).toEqual(["src/a.ts", "src/b.ts"]);
+  });
+
+  test("pairs custom exec output by call_id and treats Exit code 1 as failure", () => {
+    const program = 'await tools.exec_command({cmd: "bun test src/a.test.ts"});';
+    const call: CarafeEvent = event("codex", "tool_use", { payload: { type: "custom_tool_call", name: "exec", input: program, call_id: "call-1" } });
+    const result: CarafeEvent = { ...event("codex", "tool_result", { payload: { type: "custom_tool_call_output", call_id: "call-1", output: [{ type: "input_text", text: "Exit code: 1\\nFAIL src/a.test.ts" }] } }), seq: 2 };
+    const pieces = extractPieces([call, result], {}, {});
+    const runs = toolRuns([call, result], pieces);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toMatchObject({ command: "bun test src/a.test.ts", failed: true, resultSeq: 2 });
   });
 });

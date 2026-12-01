@@ -17,7 +17,8 @@ import { resolveHealthConsent, type PromptWriter, type TtyReader } from "./conse
 import { findAnswerFiles, questionsText, readAnswerFile, type AnswerFile } from "./answers";
 import { healthUrlsFromTrace, stateFromTrace } from "./state";
 import { preparedPieces } from "./render";
-import { noAnswersWarning, renderHandoff, reposWorkedIn, tokenEstimate, type HelperTrace } from "./render";
+import { renderHandoff, reposWorkedIn, tokenEstimate, type HelperTrace } from "./render";
+import { appendHandoffEvent } from "../board/observe";
 
 export interface HandoffOpts {
   store?: CarafeStore;
@@ -29,12 +30,39 @@ export interface HandoffOpts {
   noLive?: boolean;
   answers?: string;
   questions?: boolean;
+  json?: boolean;
   /** Test seams, and an explicit non-interactive boundary for the web app. */
   interactive?: boolean;
   ttyReader?: TtyReader;
   promptWriter?: PromptWriter;
   fetcher?: HealthFetcher;
   now?: string;
+}
+
+/** One non-recursive pointer for the reader of a continued session. The
+ * predecessor's content stays in its own handoff; this line only tells the
+ * reader where to go next. */
+export function handoffPredecessorLine(store: CarafeStore, d: { handoffSourceId?: string; handoffSourceResolved?: boolean }): string | null {
+  if (!d.handoffSourceId) return null;
+  let source: ReturnType<typeof findSession> = null;
+  if (d.handoffSourceResolved !== false) {
+    try { source = findSession(store, d.handoffSourceId); } catch { /* never guess a predecessor */ }
+  }
+  const id = source?.sessionId ?? d.handoffSourceId;
+  const title = (source?.title ?? "unresolved predecessor").replace(/[\r\n]+/g, " ").replace(/"/g, '\\"');
+  const short = id.slice(0, 10);
+  return `This session continues ${short} "${title}"; for the earlier work run: carafe handoff ${short}`;
+}
+
+/** A fork's earlier history is a pointer, not a redirect. */
+export function forkPredecessorLine(store: CarafeStore, d: { forkOf?: string; forkAtTs?: string }): string | null {
+  if (!d.forkOf) return null;
+  let source: ReturnType<typeof findSession> = null;
+  try { source = findSession(store, d.forkOf); } catch { /* preserve the id */ }
+  const id = source?.sessionId ?? d.forkOf;
+  const title = (source?.title ?? "unresolved source").replace(/[\r\n]+/g, " ").replace(/"/g, '\\"');
+  const at = d.forkAtTs ?? "the first uncopied record";
+  return `This fork starts from ${id.slice(0, 10)} "${title}"; its own work begins at ${at}; for the earlier history run: carafe handoff ${id.slice(0, 10)}`;
 }
 
 export async function runHandoff(sessionArg: string, opts: HandoffOpts = {}): Promise<void> {
@@ -45,10 +73,16 @@ export async function runHandoff(sessionArg: string, opts: HandoffOpts = {}): Pr
     : sessionArg === "current"
       ? currentSession(store)
       : findSession(store, sessionArg);
-  if (!d) { console.error(`no session found for "${sessionArg}". try: carafe list`); process.exit(1); }
+  if (!d) {
+    const message = `no session found for "${sessionArg}". try: carafe list`;
+    if (opts.json) throw new Error(message);
+    console.error(message); process.exit(1);
+  }
+  if (opts.questions && opts.json) throw new Error("--json cannot be combined with --questions");
   if (opts.questions) { console.log(`Resolved session: ${d.sessionId} — ${d.title ?? "(untitled)"}`); console.log(questionsText(store.root, d.sessionId)); return; }
 
   const events = readSession(store, d.tool, d.sessionId);
+  const carriedFiles = new Set(events.flatMap((event) => filesOf(event, d.cwd ?? undefined))).size;
   buildSessionIndex(store, d, events);
   const workedIn = reposWorkedIn(events, extractPieces(events, {}, {}), d.cwd).slice(0, 4).map((repo) => repo.path);
   const siblings = withTopFiles(store, siblingSessions(store, d, undefined, workedIn));
@@ -101,38 +135,61 @@ export async function runHandoff(sessionArg: string, opts: HandoffOpts = {}): Pr
   const answerPaths = opts.answers ? [opts.answers] : findAnswerFiles(store.root, d.sessionId);
   const answers = answerPaths.map((path) => readAnswerFile(path)).filter((file): file is AnswerFile => file != null);
   const lastMessage = preparedPieces(events, d.sessionId).filter((p) => p.lines.some((l) => /^\*\*(?:user|assistant):\*\*/.test(l))).at(-1)?.ts ?? d.endTs;
-  if (sessionArg === "current" && !answers.some((a) => Date.parse(a.writtenAt ?? "") > Date.parse(lastMessage ?? ""))) console.log(questionsText(store.root, d.sessionId));
-  // v6/V8 — the handoff is still written: a session whose agent is gone must
-  // still hand off. The person running the command is told what is missing.
-  if (!answers.length) console.error(noAnswersWarning(d.sessionId).replace(/^>\s*/, "").replace(/\*\*/g, ""));
-
+  if (!opts.json && sessionArg === "current" && !answers.some((a) => Date.parse(a.writtenAt ?? "") > Date.parse(lastMessage ?? ""))) console.log(questionsText(store.root, d.sessionId));
   const peerTraces: PeerTrace[] = [];
   const answeredAt = writtenAtOf(answers);
   if (answeredAt != null) for (const peer of listSessions(store)) {
     if (peer.sessionId === d.sessionId || !(Date.parse(activityTs(peer) ?? "") > answeredAt)) continue;
     try { peerTraces.push({ sessionId: peer.sessionId, title: peer.title, tool: peer.tool, cwd: peer.cwd, events: readSession(store, peer.tool, peer.sessionId) }); } catch { /* unreadable peer */ }
   }
-  const { text, tier, lines, redactionHits, tailStartSeq } = renderHandoff(d, events, {
+  const rendered = renderHandoff(d, events, {
     includeThinking: opts.thinking, now: opts.now, siblings, helperTraces, peerTraces,
     live, answers, answerFacts: { traceBranches, traceUrls: new Set(healthUrls) },
   });
+  const relationLines = [handoffPredecessorLine(store, d), forkPredecessorLine(store, d)].filter((line): line is string => !!line);
+  const predecessorLine = relationLines.join("\n");
+  const text = relationLines.length ? `${relationLines.join("\n\n")}\n\n${rendered.text}` : rendered.text;
+  const { tier, lines, redactionHits, tailStartSeq } = rendered;
   if (!opts.noArm) armReflex(store, d, { armedAtSeq: events.at(-1)?.seq ?? 0, tailStartSeq });
+  // v6/V8 — the handoff is still written: a session whose agent is gone must
+  // still hand off. The person running the command is told what is missing, in
+  // the file's own words (the note names the agent's own handover when there is one).
+  const noAnswersNote = text.split("\n").find((line) => line.startsWith("**No outgoing-agent answers.**"));
+  if (noAnswersNote) console.error(noAnswersNote.replace(/\*\*/g, ""));
 
   const dir = join(store.root, "handoffs");
   mkdirSync(dir, { recursive: true });
   const outPath = resolve(dir, `${d.sessionId}.md`);
   writeFileSync(outPath, text);
+  appendHandoffEvent(store.root, d, { path: outPath, tier });
 
   const totalRedactions = Object.values(redactionHits).reduce((a, b) => a + b, 0);
   const label = opts.to ?? "any agent";
+
+  if (opts.json) {
+    const bytes = Buffer.byteLength(text);
+    console.log(JSON.stringify({
+      file: outPath,
+      continue: `Read ${outPath} and continue the work`,
+      session: { id: d.sessionId, tool: d.tool, title: d.title ?? null },
+      bytes,
+      tokensEstimate: Math.round(bytes / 2.7),
+      tier,
+      redactions: redactionHits,
+      answers: answers.length ? "present" : "missing",
+    }));
+    return;
+  }
 
   console.log(`
 handoff ready → ${label}
   from: ${d.tool} session "${d.title ?? d.sessionId}"
   tier: ${tier === "full" ? "full pure trace" : "LAYERED (orientation + directory + tail; optional full trace retrieval if carafe is installed)"}
-  ${lines} trace lines${totalRedactions ? ` · ${totalRedactions} secret(s) redacted (${Object.keys(redactionHits).join(", ")})` : ""}
+  ${lines} trace lines · carries ${carriedFiles} files${totalRedactions ? ` · ${totalRedactions} secret(s) redacted (${Object.keys(redactionHits).join(", ")})` : ""}
   file: ${outPath} (${(Buffer.byteLength(text) / 1024).toFixed(0)}KB ${tokenEstimate(text.length)})
 `);
+
+  if (predecessorLine) console.log(`${predecessorLine}\n`);
 
   console.log(`Read ${outPath} and continue the work\n`);
 }
@@ -144,7 +201,7 @@ function withTopFiles(store: CarafeStore, siblings: SiblingSession[]): SiblingSe
     try {
       const counts = new Map<string, number>();
       for (const event of readSession(store, sibling.tool, sibling.sessionId)) {
-        for (const file of filesOf(event)) counts.set(file, (counts.get(file) ?? 0) + 1);
+        for (const file of filesOf(event, sibling.cwd ?? undefined)) counts.set(file, (counts.get(file) ?? 0) + 1);
       }
       const topFiles = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 3).map(([file]) => file);
       return { ...sibling, topFiles };

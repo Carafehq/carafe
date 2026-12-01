@@ -1,5 +1,5 @@
 import type { CarafeEvent } from "../format/events";
-import type { EventPieces } from "../handoff/pieces";
+import { ownerFacingText, type EventPieces } from "../handoff/pieces";
 import type { KeyMoment } from "./extract";
 import { buildSignalContext, clip, fileSetOf, hasChoiceCue, isAck, isAffirmative, isRefusal, stripRolePrefix, tokenJaccard, type SignalContext } from "./signals";
 
@@ -61,7 +61,8 @@ export function detectBends(events: CarafeEvent[], pieces: EventPieces[], goalSe
   for (let index = 0; index < blocks.length; index++) {
     const block = blocks[index]!;
     if (!block.userLine || block.startSeq === goalSeq) continue;
-    const userText = stripRolePrefix(block.userLine);
+    const userText = ownerFacingText(block.userLine);
+    const displayedUser = userText;
     // A pasted log ("3:31:24 PM: build-image version …") is evidence, not a choice,
     // however many cue words it happens to contain.
     const pastedLog = /^\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?\b|^\[\d{4}-\d{2}-\d{2}T/i.test(userText);
@@ -79,7 +80,7 @@ export function detectBends(events: CarafeEvent[], pieces: EventPieces[], goalSe
     if (isAck(userText) && !proposal) continue;
 
     if (pastedLog) {
-      moments.push({ kind: "ask", seq: block.startSeq, text: clip(block.userLine, 800), ...(bend ? { note: "trajectory changed" } : {}) });
+      moments.push({ kind: "ask", seq: block.startSeq, text: clip(displayedUser, 800), ...(bend ? { note: "trajectory changed" } : {}) });
     } else if (chosen && options && previous && !isRefusal(userText)) {
       moments.push({
         kind: "decision",
@@ -88,7 +89,7 @@ export function detectBends(events: CarafeEvent[], pieces: EventPieces[], goalSe
         text: `${clip(options.headline, 160)} → ${clip(chosen, 120)}`,
         ...(bend ? { note: "trajectory changed" } : {}),
       });
-      moments.push({ kind: "ask", seq: block.startSeq, text: clip(block.userLine, 800), ...(bend ? { note: "trajectory changed" } : {}) });
+      moments.push({ kind: "ask", seq: block.startSeq, text: clip(displayedUser, 800), ...(bend ? { note: "trajectory changed" } : {}) });
     } else if (proposal && isAffirmative(userText) && !isRefusal(userText)) {
       moments.push({
         kind: "decision",
@@ -98,15 +99,15 @@ export function detectBends(events: CarafeEvent[], pieces: EventPieces[], goalSe
         ...(bend ? { note: "trajectory changed" } : {}),
       });
     } else if (proposal && isRefusal(userText)) {
-      moments.push({ kind: "ask", seq: block.startSeq, text: clip(block.userLine, 800), ...(bend ? { note: "trajectory changed" } : {}) });
+      moments.push({ kind: "ask", seq: block.startSeq, text: clip(displayedUser, 800), ...(bend ? { note: "trajectory changed" } : {}) });
     } else if (isRefusal(userText)) {
-      moments.push({ kind: "ask", seq: block.startSeq, text: clip(block.userLine, 800), ...(bend ? { note: "trajectory changed" } : {}) });
+      moments.push({ kind: "ask", seq: block.startSeq, text: clip(displayedUser, 800), ...(bend ? { note: "trajectory changed" } : {}) });
     } else if (hasContrastiveChoice(userText)) {
-      moments.push({ kind: "decision", seq: block.startSeq, text: clip(block.userLine, 400), ...(bend ? { note: "trajectory changed" } : {}) });
+      moments.push({ kind: "decision", seq: block.startSeq, text: clip(displayedUser, 400), ...(bend ? { note: "trajectory changed" } : {}) });
     } else if (bend && hasChoiceCue(userText)) {
-      moments.push({ kind: "decision", seq: block.startSeq, text: clip(block.userLine, 400), note: "trajectory changed" });
+      moments.push({ kind: "decision", seq: block.startSeq, text: clip(displayedUser, 400), note: "trajectory changed" });
     } else {
-      moments.push({ kind: "ask", seq: block.startSeq, text: clip(block.userLine, 800), ...(bend ? { note: "trajectory changed" } : {}) });
+      moments.push({ kind: "ask", seq: block.startSeq, text: clip(displayedUser, 800), ...(bend ? { note: "trajectory changed" } : {}) });
     }
     // Rendering replaces the bare "trajectory changed" label with what the
     // assistant did next; selection still keys off the note, unchanged.

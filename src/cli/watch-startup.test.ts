@@ -3,11 +3,11 @@
  * Synthetic stores only (a mkdtemp workspace whose paths contain spaces).
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { CarafeStore } from "../format/store";
-import { indexCatalogPath, sessionIndexPath } from "../search/session-index";
+import { indexCatalogPath, sessionIndexFreshness, sessionIndexPath } from "../search/session-index";
 import { listCheckpoints, maybeAutoCheckpointAt, resetFreeSpaceCache } from "../state/checkpoint";
 import { runImport, type ImportResult } from "./import";
 import { formatServiceStatus, formatWatchdogReport, checkWatchdog, statusService, type ServiceRunner } from "./service";
@@ -261,5 +261,51 @@ describe("startup visibility", () => {
     writeHeartbeat(carafeRoot, hb);
     expect(formatWatchdogReport(checkWatchdog({ ...opts, pidAlive: () => true }))).not.toContain("startup:");
     expect(formatServiceStatus(statusService(opts))).not.toContain("startup:");
+  });
+});
+
+describe("watcher index failures cool down", () => {
+  test("a session whose index build fails is retried once per rebuild interval, not on every tick it changes", async () => {
+    const dir = repo("delta repo");
+    const source = writeSession("failing-index", dir, 60_000);
+    const store = new CarafeStore();
+    let now = Date.now();
+    const errors: string[] = [];
+    const { cycle: c } = cycle({ now: () => now, error: (m) => errors.push(m), snapshot: () => null });
+    await c.firstImport();
+    const failures = () => errors.filter((m) => m.startsWith("index failed claude-code failing-index")).length;
+
+    // An index file that is not a database, old enough to escape the young-index debounce.
+    const indexPath = sessionIndexPath(store, { tool: "claude-code", sessionId: "failing-index" });
+    mkdirSync(join(indexPath, ".."), { recursive: true });
+    writeFileSync(indexPath, "this is not a sqlite database");
+    utimesSync(indexPath, new Date(now - 600_000), new Date(now - 600_000));
+
+    await c.tick();
+    expect(failures()).toBe(1);
+    expect(errors.find((m) => m.startsWith("index failed"))).toContain("retried after 5 min once the session changes; `carafe index failing-index --rebuild` retries now");
+
+    // The session keeps changing on the next tick: inside the interval, no retry.
+    now += 60_000;
+    appendFileSync(source, JSON.stringify({ type: "user", sessionId: "failing-index", uuid: "failing-index-u-late", timestamp: new Date(now).toISOString(), cwd: dir, isSidechain: false, message: { content: "one more change" } }) + "\n");
+    await c.tick();
+    expect(JSON.parse(await Bun.file(store.distillatePath("claude-code", "failing-index")).text()).eventCount).toBe(51); // the change was captured…
+    expect(failures()).toBe(1); // …but the index was not retried
+
+    // Past the interval, a change earns one more attempt.
+    now += 6 * 60_000;
+    appendFileSync(source, JSON.stringify({ type: "user", sessionId: "failing-index", uuid: "failing-index-u-later", timestamp: new Date(now).toISOString(), cwd: dir, isSidechain: false, message: { content: "and another" } }) + "\n");
+    utimesSync(indexPath, new Date(now - 600_000), new Date(now - 600_000));
+    await c.tick();
+    expect(failures()).toBe(2);
+
+    // Once the cause is gone the next attempt succeeds and the index exists.
+    now += 6 * 60_000;
+    unlinkSync(indexPath);
+    appendFileSync(source, JSON.stringify({ type: "user", sessionId: "failing-index", uuid: "failing-index-u-fixed", timestamp: new Date(now).toISOString(), cwd: dir, isSidechain: false, message: { content: "fixed now" } }) + "\n");
+    await c.tick();
+    expect(failures()).toBe(2);
+    expect(existsSync(indexPath)).toBe(true);
+    expect(sessionIndexFreshness(store, JSON.parse(await Bun.file(store.distillatePath("claude-code", "failing-index")).text()))).toBe("fresh");
   });
 });

@@ -111,8 +111,18 @@ export function isAnswer(askSentence: string, nextUserText: string | null): bool
 /** Each sentence with where it sits in `text`, so a quote can be cut from the
  *  text itself rather than rebuilt from the pieces. */
 function sentencesOf(text: string): Array<{ text: string; start: number; end: number }> {
+  // A URL query and a markdown title can contain `?` without ending the
+  // assistant's sentence. Mask those marks only while finding boundaries; the
+  // returned text is still copied verbatim from the trace.
+  const masked = text.split("");
+  const mask = (start: number, end: number): void => {
+    for (let index = start; index < end; index++) if (masked[index] === "?") masked[index] = "\uE000";
+  };
+  for (const match of text.matchAll(/https?:\/\/[^\s)]+/gi)) mask(match.index!, match.index! + match[0].length);
+  for (const match of text.matchAll(/\[[^\]]*\]/g)) mask(match.index!, match.index! + match[0].length);
+  const scan = masked.join("");
   const out: Array<{ text: string; start: number; end: number }> = [];
-  for (const match of text.matchAll(/[^.!?\n]+[.!?]?/g)) {
+  for (const match of scan.matchAll(/[^.!?\n]+[.!?]?/g)) {
     const raw = match[0];
     const lead = raw.length - raw.trimStart().length;
     const sentence = raw.trim();
@@ -124,7 +134,16 @@ function sentencesOf(text: string): Array<{ text: string; start: number; end: nu
 export function isAskSentence(sentence: string): boolean {
   const text = sentence.trim();
   if (!text || LIST_MARKER_RE.test(text)) return false;
-  if (text.endsWith("?")) return true;
+  // These are documents or fragments, not a whole question to the owner.
+  const openBrackets = text.match(/\[/g)?.length ?? 0;
+  const closeBrackets = text.match(/\]/g)?.length ?? 0;
+  if (text.includes("|") || (text.includes("[") && openBrackets !== closeBrackets)) return false;
+  if (text.endsWith("?")) {
+    const beforeQuestion = text.slice(0, -1);
+    if (/https?:\/\/[^\s)]*$/i.test(beforeQuestion)) return false;
+    if (beforeQuestion.lastIndexOf("[") > beforeQuestion.lastIndexOf("]")) return false;
+    return true;
+  }
   if (ASK_OPENING_RE.test(text)) return true;
   return OWNER_RE.test(text) && ASK_ALTERNATIVE_RES.some((re) => re.test(text));
 }

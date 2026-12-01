@@ -4,7 +4,7 @@
  * gitBranch, isSidechain; standalone meta events (ai-title / custom-title /
  * last-prompt / pr-link / mode) reference sessions by sessionId.
  */
-import { readdirSync, statSync } from "fs";
+import { readFileSync, readdirSync, statSync } from "fs";
 import { join } from "path";
 import { TitlePicker, type ParsedRawEvent, type ParsedSession, type SourceFile } from "./types";
 import { ccUsageByModel } from "../query/usage";
@@ -16,17 +16,43 @@ const KIND_MAP: Record<string, string> = {
   user: "user", assistant: "assistant", system: "system", summary: "meta",
 };
 
+type ReleaseMarker = { releasedAt: string; releasedReason: string };
+
+export function readReleaseMarker(path: string): ReleaseMarker | null {
+  try {
+    const value = JSON.parse(readFileSync(path, "utf8")) as any;
+    if (value?.v !== 1 || typeof value.releasedAt !== "string" || typeof value.reason !== "string") return null;
+    return { releasedAt: value.releasedAt, releasedReason: value.reason };
+  } catch { return null; }
+}
+
 function walk(dir: string, out: SourceFile[]): void {
   let entries: string[] = [];
   try { entries = readdirSync(dir); } catch { return; }
+  const transcripts = new Set<string>();
+  const markers = new Map<string, { path: string; size: number; mtimeMs: number; birthtimeMs: number; marker: ReleaseMarker }>();
   for (const e of entries) {
     const p = join(dir, e);
     let st; try { st = statSync(p); } catch { continue; }
     if (st.isDirectory()) { walk(p, out); continue; }
+    if (e.endsWith(".desktop-released.json")) {
+      // Discovery is intentionally stat-only. Import reads the marker only if
+      // its stat stamp is new; an idle watcher must not parse every marker.
+      markers.set(e.slice(0, -".desktop-released.json".length), { path: p, size: Number(st.size), mtimeMs: Number(st.mtimeMs), birthtimeMs: Number(st.birthtimeMs), marker: { releasedAt: "", releasedReason: "" } });
+      continue;
+    }
     if (!e.endsWith(".jsonl")) continue;
+    transcripts.add(e.slice(0, -6));
     // sessionId = filename stem (session uuids and agent ids are globally unique)
-    out.push({ tool: TOOL, sessionId: e.slice(0, -6), path: p, size: st.size, mtimeMs: st.mtimeMs });
+    out.push({ tool: TOOL, sessionId: e.slice(0, -6), path: p, size: st.size, mtimeMs: st.mtimeMs, birthtimeMs: st.birthtimeMs });
   }
+  // A marker is meaningful only while its transcript is absent.  The source
+  // walk already saw both entries, so this requires no second directory read.
+  for (const [sessionId, item] of markers) if (!transcripts.has(sessionId)) out.push({
+    tool: TOOL, sessionId, path: item.path, size: item.size, mtimeMs: item.mtimeMs,
+    birthtimeMs: item.birthtimeMs, markerOnly: true,
+    releasedAt: item.marker.releasedAt, releasedReason: item.marker.releasedReason,
+  });
 }
 
 export function discover(): SourceFile[] {

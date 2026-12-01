@@ -3,6 +3,7 @@ import { basename } from "path";
 import type { CarafeEvent } from "../format/events";
 import type { SessionDistillate } from "../format/distillate";
 import { filesOf } from "../handoff/pieces";
+import { codexMessageText, codexRenderedRole, codexTwins } from "../adapters/codex";
 import { priceUsage } from "./pricing";
 
 export interface SessionSummary {
@@ -61,6 +62,7 @@ const isSys = (raw: any, t: string) => raw?.isMeta === true || SYS.some((m) => t
 
 function textOf(ev: CarafeEvent): string {
   const raw: any = ev.raw;
+  if (ev.tool === "codex") return codexMessageText(raw);
   const c = raw?.message?.content ?? raw?.payload?.message ?? raw?.payload?.content;
   if (typeof c === "string") return c;
   if (Array.isArray(c)) return c.filter((x: any) => x?.type === "text" && x.text).map((x: any) => x.text).join(" ");
@@ -80,6 +82,7 @@ export function summarize(d: SessionDistillate, events: CarafeEvent[]): SessionS
   const days = new Set<string>();
   let prevTs: number | null = null;
   let runs = 0;
+  const codexMessageTwins = d.tool === "codex" ? codexTwins(events.map((event) => event.raw)) : null;
   for (const ev of events) {
     if (ev.ts) {
       const t = Date.parse(ev.ts);
@@ -89,16 +92,22 @@ export function summarize(d: SessionDistillate, events: CarafeEvent[]): SessionS
         prevTs = t;
       }
     }
-    for (const f of filesOf(ev)) fileCounts.set(basename(f), (fileCounts.get(basename(f)) ?? 0) + 1);
+    for (const f of filesOf(ev, d.cwd ?? undefined)) fileCounts.set(basename(f), (fileCounts.get(basename(f)) ?? 0) + 1);
     const raw: any = ev.raw;
     if (raw?.type === "pr-link" && raw.prUrl) prLinks.add(raw.prUrl);
     agentSpawns += agentSpawnsIn(ev);
     spendOf(ev, bytes);
-    if (!goal && ev.kind === "user") {
+    const role = ev.tool === "codex" && codexMessageTwins ? codexRenderedRole(ev.raw, codexMessageTwins) : null;
+    const isOwner = ev.tool === "codex" ? role === "user" || (role === null && ev.kind === "user" && !(ev.raw as any)?.type) : ev.kind === "user";
+    if (!goal && isOwner) {
       const txt = textOf(ev);
-      if (txt.trim() && !isSys(raw, txt)) goal = txt.trim().replace(/\s+/g, " ").slice(0, 220);
+      // Codex briefs are the session subject/title, not a progress goal. Keep
+      // the card honest until the session states an actionable goal in a later
+      // user turn.
+      const opensWithBrief = d.tool === "codex" && /(?:^|\n)\s*#{1,6}\s+Brief\s*[:—-]/i.test(txt);
+      if (txt.trim() && !opensWithBrief && !isSys(raw, txt)) goal = txt.trim().replace(/\s+/g, " ").slice(0, 220);
     }
-    if (ev.kind === "assistant") {
+    if (ev.tool === "codex" ? role === "assistant" : ev.kind === "assistant") {
       const txt = textOf(ev);
       if (txt.trim()) state = txt.trim().replace(/\s+/g, " ").slice(0, 220); // keep last non-empty
     }

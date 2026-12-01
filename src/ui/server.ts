@@ -8,18 +8,18 @@ import { existsSync, readdirSync } from "fs";
 import { join, resolve } from "path";
 import { CarafeStore } from "../format/store";
 import type { SessionDistillate } from "../format/distillate";
-import { SearchIndex } from "../search/index";
+import { SEARCH_MAX_MS_PER_TICK, SEARCH_MAX_SESSIONS_PER_TICK, SearchIndex, type SearchReindexResult } from "../search/index";
 import { activityTs, findSession, isNoise, isSpawned, listWithHierarchy } from "../query/sessions";
 import { readSession } from "../format/sessions";
 import { extractPieces } from "../handoff/pieces";
-import { runHandoff } from "../handoff/handoff";
+import { forkPredecessorLine, handoffPredecessorLine, runHandoff } from "../handoff/handoff";
 import { CHARS_PER_TOKEN, tokenEstimate } from "../handoff/render";
 import { summarize } from "../query/summary";
 import { runImport } from "../cli/import";
 import { releaseWatchLock, tryAcquireWatchLock, watchLockHolderPid, type WatchLock } from "../cli/watch-lock";
 import { isServiceLoaded, servicePaths } from "../cli/service";
 import { computeAnalytics } from "../query/analytics";
-import { listCheckpoints } from "../state/checkpoint";
+import { listSessionCheckpoints } from "../state/checkpoint";
 import { listRefCheckpoints } from "../state/gitrefs";
 import { applyUndo, planUndo, writeRewindBrief, type UndoPlan } from "../state/undo";
 import { pageHtml } from "./html";
@@ -80,7 +80,7 @@ function planDetail(plan: UndoPlan) {
 }
 
 function checkpointSummary(store: CarafeStore, d: any) {
-  const local = listCheckpoints(store, d.tool, d.sessionId);
+  const local = listSessionCheckpoints(store, d);
   let refs: Array<{ seq: number; sha: string }> = [];
   if (d.cwd) {
     try { refs = listRefCheckpoints(d.cwd, d.tool, d.sessionId); } catch { refs = []; }
@@ -114,9 +114,10 @@ export function proRouteMissing(feature: "share" | "distill"): { error: string; 
 export function recentSessions(
   h: { sessions: SessionDistillate[]; parentOf: Record<string, unknown>; orphanSpawns: Record<string, unknown> },
   opts: { all?: boolean; tool?: string } = {},
+  store?: CarafeStore,
 ): SessionDistillate[] {
   return h.sessions
-    .filter((d) => (opts.all ? true : !d.sidechain && !h.parentOf[d.sessionId] && !h.orphanSpawns[d.sessionId] && !isNoise(d) && !isSpawned(d))
+    .filter((d) => (opts.all ? true : !d.sidechain && !h.parentOf[d.sessionId] && !h.orphanSpawns[d.sessionId] && !isNoise(d, store) && !isSpawned(d))
       && (opts.tool ? d.tool === opts.tool : true))
     .sort((a, b) => (activityTs(b) ?? "").localeCompare(activityTs(a) ?? ""));
 }
@@ -126,6 +127,12 @@ export function recentSessions(
  *  agent actually pays — exactly the error that makes it read the wrong thing. */
 export function handoffTokens(bytes: number): { tokens: number; tokenLabel: string } {
   return { tokens: Math.round(bytes / CHARS_PER_TOKEN), tokenLabel: tokenEstimate(bytes) };
+}
+
+/** One bounded corpus refresh shared by the UI sync loop and its receive hook. */
+export function refreshSearchIndexForSync(idx: SearchIndex, filesImported = 0): SearchReindexResult | null {
+  if (filesImported <= 0 && idx.pendingCount() === 0) return null;
+  return idx.reindex({ maxSessions: SEARCH_MAX_SESSIONS_PER_TICK, maxMs: SEARCH_MAX_MS_PER_TICK });
 }
 
 export async function runUI(opts: { port?: number; open?: boolean } = {}): Promise<void> {
@@ -157,8 +164,8 @@ export async function runUI(opts: { port?: number; open?: boolean } = {}): Promi
         if (label) process.stderr.write(`${label}: capture already handled by another Carafe process\n`);
         return;
       }
-      const r = await runImport({ quiet: true, snapshot: true });
-      if (r.filesImported > 0 || idx.isStale()) idx.reindex();
+      const r = await runImport({ quiet: true, snapshot: true, relations: "bounded" });
+      refreshSearchIndexForSync(idx, r.filesImported);
       if (label || r.filesImported > 0) process.stderr.write(`${label ?? "sync"}: ${r.filesImported} new session file(s)\n`);
     } catch (e) { process.stderr.write(`sync error (will retry): ${(e as Error).message}\n`); }
     finally { syncing = false; }
@@ -184,7 +191,7 @@ export async function runUI(opts: { port?: number; open?: boolean } = {}): Promi
           const handled = await pro.handleUi(req, {
             store, url, json,
             pieces: (d) => getPieces(store, d, false).pieces,
-            afterReceive: () => { idx.reindex(); pieceCache.clear(); },
+            afterReceive: () => { refreshSearchIndexForSync(idx, 1); pieceCache.clear(); },
           });
           if (handled) return handled;
         }
@@ -203,18 +210,18 @@ export async function runUI(opts: { port?: number; open?: boolean } = {}): Promi
           const limit = Number(url.searchParams.get("limit") ?? 30);
           const h = listWithHierarchy(store);
           if (!q) {
-            const s = recentSessions(h, { all, tool }).slice(0, limit);
+            const s = recentSessions(h, { all, tool }, store).slice(0, limit);
             return json({
               mode: "recent",
               results: s.map((d) => ({
-                ...toCard(d),
+                ...toCard(d, h),
                 subCount: (h.childrenOf[d.sessionId] ?? []).length,
                 subs: (h.childrenOf[d.sessionId] ?? []).map((c) => ({ id: c.sessionId, title: c.title, endTs: c.endTs, events: c.eventCount })),
               })),
             });
           }
           const hits = idx.search(q, { limit, tool, includeSidechain: all });
-          return json({ mode: "search", results: hits.map((x) => ({ ...toCardFromHit(x), snippet: x.snippet, sub: !!h.parentOf[x.sessionId] || !!h.orphanSpawns[x.sessionId] })) });
+          return json({ mode: "search", results: hits.map((x) => ({ ...toCardFromHit(x, h), snippet: x.snippet, sub: !!h.parentOf[x.sessionId] || !!h.orphanSpawns[x.sessionId] })) });
         }
 
         const mSes = p.match(/^\/api\/session\/([^/]+)$/);
@@ -250,7 +257,7 @@ export async function runUI(opts: { port?: number; open?: boolean } = {}): Promi
           const subs = (hier.childrenOf[d.sessionId] ?? []).map((c) => ({ id: c.sessionId, title: c.title, endTs: c.endTs, events: c.eventCount }));
           const checkpoints = checkpointSummary(store, d);
           return json({
-            meta: toCard(d), analytics: summary.analytics, notes: summary.notes,
+            meta: toCard(d, hier), analytics: summary.analytics, notes: summary.notes,
             resumeId: d.internalSessionId || d.sessionId,
             parent: parentD ? { id: parentD.sessionId, title: parentD.title } : null,
             subsessions: subs,
@@ -363,7 +370,7 @@ export async function runUI(opts: { port?: number; open?: boolean } = {}): Promi
           await runHandoff(body.id, { store, to: body.to, interactive: false });
           const file = resolve(store.root, "handoffs", `${d.sessionId}.md`);
           const bytes = (await Bun.file(file).text()).length;
-          return json({ ok: true, file, ...handoffTokens(bytes), to: body.to });
+          return json({ ok: true, file, ...handoffTokens(bytes), to: body.to, predecessorLine: [handoffPredecessorLine(store, d), forkPredecessorLine(store, d)].filter(Boolean).join("\n") || null });
         }
 
         return new Response("not found", { status: 404 });
@@ -378,11 +385,39 @@ export async function runUI(opts: { port?: number; open?: boolean } = {}): Promi
   if (opts.open !== false) { try { Bun.spawn(["open", addr]); } catch { /* non-mac */ } }
 }
 
-function toCard(d: any) {
-  return { id: d.sessionId, tool: d.tool, title: d.title, cwd: d.cwd, branch: d.gitBranch,
-    startTs: d.startTs, endTs: d.endTs, events: d.eventCount, tools: d.toolUseCount, sidechain: d.sidechain };
+function handoffCardRelations(d: any, h?: { sessions: SessionDistillate[]; continuedBy: Record<string, SessionDistillate[]>; forksOf?: Record<string, SessionDistillate[]> }) {
+  const source = h && d.handoffSourceId && d.handoffSourceResolved !== false
+    ? h.sessions.find((candidate) => candidate.sessionId === d.handoffSourceId) ?? null
+    : null;
+  const children = h?.continuedBy[d.sessionId] ?? [];
+  const forkSource = h && d.forkOf ? h.sessions.find((candidate) => candidate.sessionId === d.forkOf) ?? null : null;
+  const forks = h?.forksOf?.[d.sessionId] ?? [];
+  return {
+    handoffSourceId: d.handoffSourceId ?? null,
+    handoffSourceResolved: d.handoffSourceId ? d.handoffSourceResolved !== false : null,
+    handoffSource: source ? { id: source.sessionId, title: source.title ?? source.sessionId } : null,
+    continuedBy: children.map((child) => child.sessionId),
+    continuedBySessions: children.map((child) => ({ id: child.sessionId, title: child.title ?? child.sessionId })),
+    copyOf: d.copyOf ?? null,
+    copyReason: d.copyReason ?? null,
+    copyOfSession: d.copyOf ? (() => { const source = h?.sessions.find((candidate) => candidate.sessionId === d.copyOf); return source ? { id: source.sessionId, title: source.title ?? source.sessionId } : { id: d.copyOf, title: d.copyOf }; })() : null,
+    forkOf: d.forkOf ?? null,
+    forkAtTs: d.forkAtTs ?? null,
+    forkSource: forkSource ? { id: forkSource.sessionId, title: forkSource.title ?? forkSource.sessionId } : (d.forkOf ? { id: d.forkOf, title: d.forkOf } : null),
+    forks: forks.map((child) => ({ id: child.sessionId, title: child.title ?? child.sessionId })),
+    releasedAt: d.releasedAt ?? null,
+    releasedReason: d.releasedReason ?? null,
+  };
 }
-function toCardFromHit(h: any) {
-  return { id: h.sessionId, tool: h.tool, title: h.title, cwd: h.cwd, branch: h.gitBranch,
-    endTs: h.endTs, events: h.eventCount, tools: 0, sidechain: h.sidechain };
+
+function toCard(d: any, h?: { sessions: SessionDistillate[]; continuedBy: Record<string, SessionDistillate[]>; forksOf?: Record<string, SessionDistillate[]> }) {
+  return { id: d.sessionId, tool: d.tool, title: d.title ?? d.firstUserLine ?? "untitled", cwd: d.cwd, branch: d.gitBranch,
+    startTs: d.startTs, endTs: d.endTs, events: d.eventCount, tools: d.toolUseCount, sidechain: d.sidechain,
+    ...handoffCardRelations(d, h) };
+}
+function toCardFromHit(hit: any, hierarchy: { sessions: SessionDistillate[]; continuedBy: Record<string, SessionDistillate[]>; forksOf?: Record<string, SessionDistillate[]> }) {
+  const d = hierarchy.sessions.find((session) => session.sessionId === hit.sessionId);
+  return { id: hit.sessionId, tool: hit.tool, title: hit.title ?? "untitled", cwd: hit.cwd, branch: hit.gitBranch,
+    endTs: hit.endTs, events: hit.eventCount, tools: 0, sidechain: hit.sidechain,
+    ...handoffCardRelations(d ?? hit, hierarchy) };
 }

@@ -43,6 +43,30 @@ export interface StoreStats {
   sessionBytesStored: number; // compressed bytes on disk
 }
 
+/** Persisted, stat-only knowledge about a Codex rollout page. The importer
+ * uses this to skip every unchanged page after the first validated import. */
+export interface CodexPageState {
+  threadId: string | null;
+  paginated: boolean;
+  historyMode?: string;
+  historyBase?: {
+    threadId: string;
+    endOrdinalExclusive?: number;
+    endByteOffset?: number;
+  };
+  stem: string;
+  storageId: string;
+  size: number;
+  mtimeMs: number;
+  /** Uncompressed source size when the source is a zstd frame. */
+  contentSize?: number;
+}
+
+/** Codex's source identity is the plain JSONL path even after replacement by zstd. */
+export function logicalCodexSourcePath(path: string): string {
+  return path.endsWith(".jsonl.zst") ? path.slice(0, -".zst".length) : path;
+}
+
 export class CarafeStore {
   readonly root: string;
   readonly stats: StoreStats = {
@@ -115,15 +139,32 @@ export class CarafeStore {
   saveSessionSources(m: Record<string, string>): void {
     atomicWriteFileSync(this.sourcesPath(), JSON.stringify(m));
   }
+  private codexPagesPath(): string { return join(this.root, "state", "codex-pages.json"); }
+  loadCodexPages(): Record<string, CodexPageState> {
+    try { return JSON.parse(readFileSync(this.codexPagesPath(), "utf8")); } catch { return {}; }
+  }
+  saveCodexPages(m: Record<string, CodexPageState>): void {
+    atomicWriteFileSync(this.codexPagesPath(), JSON.stringify(m));
+  }
   /**
    * Resolve a unique storage id for (tool, stem, path). Clean stem for the 95%;
    * short path-hash suffix only when a *different* source already owns the stem.
    */
   resolveStorageId(sources: Record<string, string>, tool: string, stem: string, path: string): string {
     const owner = sources[`${tool}/${stem}`];
-    if (!owner || owner === path) { sources[`${tool}/${stem}`] = path; return stem; }
+    const logicalPath = tool === "codex" ? logicalCodexSourcePath(path) : path;
+    const logicalOwner = tool === "codex" && owner ? logicalCodexSourcePath(owner) : owner;
+    if (!owner || logicalOwner === logicalPath) { sources[`${tool}/${stem}`] = logicalPath; return stem; }
     const id = `${stem}-${sha256(path).slice(0, 6)}`;
-    sources[`${tool}/${id}`] = path;
+    sources[`${tool}/${id}`] = logicalPath;
     return id;
+  }
+
+  /** Every validated page of one Codex thread shares the thread id. The path
+   * ownership entry is separate so all page paths remain recognisable, while
+   * ordinary same-stem files continue using resolveStorageId above. */
+  resolveThreadStorageId(sources: Record<string, string>, tool: string, threadId: string, path: string): string {
+    sources[`${tool}/thread/${threadId}/${logicalCodexSourcePath(path)}`] = threadId;
+    return threadId;
   }
 }

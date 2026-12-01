@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "fs";
+import { mkdirSync, mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { buildCorpus } from "../bench/corpus";
@@ -54,11 +54,21 @@ describe("project reflex", () => {
     recentDb.run(`DELETE FROM block_files WHERE basename = 'service.ts'`);
     recentDb.run(`INSERT INTO moment_files (seq, file, basename) VALUES (?, ?, ?)`, [recentMoment.seq, "src/recent-only.ts", "recent-only.ts"]);
     recentDb.close();
-    const sources = sessionsForCwd(store, "/tmp/reflex-project/packages/api");
+    const sources = sessionsForCwd(store, "/tmp/reflex-project");
     expect(sources.map((source) => source.session.sessionId)).toEqual(["recent-session", old.session.sessionId]);
-    const result = reflex({ store, sessions: sources, cwd: "/tmp/reflex-project/packages/api", turnText: "src/auth/service.ts keeps failing; also revisit src/recent-only.ts", receiverId: "project-old" });
+    const result = reflex({ store, sessions: sources, cwd: "/tmp/reflex-project", turnText: "src/auth/service.ts keeps failing; also revisit src/recent-only.ts", receiverId: "project-old" });
     expect(result.pointers.some((pointer) => pointer.sessionId === old.session.sessionId && pointer.kind === "deadend")).toBe(true);
-    expect(result.text).toContain("[carafe reflex · 2 sessions in api]");
+    expect(result.text).toContain("[carafe reflex · 2 sessions in reflex-project]");
+  });
+
+  test("a parent-folder session is not memory for a child project", () => {
+    const store = new CarafeStore(root);
+    const parent = mkdtempSync(join(tmpdir(), "carafe-parent-project-"));
+    const child = join(parent, "carafe"); mkdirSync(child);
+    const base = fixtureSession(store);
+    cloneSession(store, base, "parent-folder-session", { cwd: parent, day: 2 });
+    expect(sessionsForCwd(store, child)).toEqual([]);
+    rmSync(parent, { recursive: true, force: true });
   });
 
   test("the current session excludes its last chapter but can answer from an earlier one", () => {

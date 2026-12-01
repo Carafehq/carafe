@@ -3,6 +3,10 @@ export const CLI_USAGE = `carafe — the continuity layer for AI coding agents
 
 usage:
   carafe import [--limit N] [--tool T]        backfill existing sessions
+  carafe board [--workspace PATH] [--since 24h] [--json] [--stats]  parallel workspace board
+  carafe note "TEXT"                          leave an unverified workspace note
+  carafe reserve <path...> [--for 2h] [--note TEXT]  reserve paths softly
+  carafe release <path...> | --all            release your reservations
   carafe watch  [--interval SECONDS] [--no-watchdog]  continuous capture (default 4s)
   carafe service enable|disable|status        background capture OS service (status names the carafe it runs)
     [--keep-owner]                            enable: leave a service that runs another carafe as it is
@@ -16,7 +20,7 @@ usage:
   carafe handoff <id|latest|current> [--to LABEL]  handoff ready → any agent (optional display label only)
     [--live]                                  ...and re-check the remotes and health URLs (MAKES NETWORK REQUESTS)
     [--no-live]                               skip all network checks for this run
-    [--questions] [--answers PATH]            ...the five questions to answer first, or a written answer file
+    [--questions] [--answers PATH] [--json]    ...the five questions to answer first, or a written answer file
   carafe live status|allow|deny|forget        inspect or change per-workspace health-check consent
     [--workspace PATH] [--host H]
   carafe checkpoint <id|latest> [--list]      snapshot or list worktree checkpoints
@@ -37,7 +41,7 @@ usage:
   carafe bench reflex [--tier gate|full]        deterministic retrieval-reflex benchmark
   carafe bench handoff --dir DIR                handoff corpus: false statements, missing facts, invariants
   carafe grep <id> <pattern> [--limit N] [--deep] search within a session (indexed; --deep scans the trace)
-  carafe show <id> [--seq A-B] [--max-chars N] print a section verbatim (default cap 60K; 0 is unlimited)
+  carafe show <id> [--seq N|A-B] [--max-chars N] print a section verbatim (default cap 60K; 0 is unlimited)
   carafe search [--session <id>] <query>      ranked recall across the corpus or one session's turns
   carafe ui [--port N] [--no-open]            the switcher (search · sessions · handoff)
   carafe reindex [--force]                    rebuild the search index

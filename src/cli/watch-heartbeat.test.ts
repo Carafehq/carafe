@@ -38,6 +38,7 @@ describe("heartbeat file", () => {
     const read = readHeartbeat(store)!;
     expect(read).toEqual(hb);
     expect(read.at).toBe(iso(T0 + 1000));
+    expect(read.processStartedAt).toBe(hb.processStartedAt);
     expect(read.stageSince).toBe(iso(T0 + 1000));
     writeFileSync(heartbeatPath(store), "{ half a fi");
     expect(readHeartbeat(store)).toBeNull();

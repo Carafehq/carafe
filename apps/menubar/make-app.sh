@@ -110,9 +110,12 @@ if [ "$MODE" = release ]; then
   mkdir -p "$OUT"
   ZIP="$OUT/$ZIP_PREFIX-$VERSION.zip"
   rm -f "$ZIP" "$ZIP.sha256"
+  NOTARIZED=no
   if [ "$IDENTITY" != "-" ] && { [ -n "${CARAFE_NOTARY_PROFILE:-}" ] || [ -n "${NOTARY_APPLE_ID:-}" ]; }; then
     codesign --force --options runtime --timestamp --entitlements carafe.entitlements --sign "$IDENTITY" "$APP"/Contents/MacOS/carafe-*
     codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
+    # notarytool accepts an archive; this is only the submission copy. The
+    # release archive below is deliberately made after stapling.
     ditto -c -k --keepParent "$APP" "$STAGE/notarize.zip"
     if [ -n "${CARAFE_NOTARY_PROFILE:-}" ]; then
       xcrun notarytool submit "$STAGE/notarize.zip" --keychain-profile "$CARAFE_NOTARY_PROFILE" --wait
@@ -120,13 +123,29 @@ if [ "$MODE" = release ]; then
       xcrun notarytool submit "$STAGE/notarize.zip" --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" --password "$NOTARY_PASSWORD" --wait
     fi
     xcrun stapler staple "$APP"
+    NOTARIZED=yes
     SIGNED="Developer ID signed, notarized and stapled"
   elif [ "$IDENTITY" != "-" ]; then
     SIGNED="Developer ID signed, NOT notarized (no notary credentials)"
   else
     SIGNED="ad-hoc signed, not notarized: macOS will ask the user to right-click → Open once"
   fi
+  # The stapled ticket must survive the release archive boundary. Validate the
+  # app extracted from the exact zip we are about to publish, not the staged app.
   ditto -c -k --keepParent "$APP" "$ZIP"
+  if [ "$NOTARIZED" = yes ]; then
+    VALIDATE="$STAGE/release-validate"
+    rm -rf "$VALIDATE"
+    mkdir -p "$VALIDATE"
+    ditto -x -k "$ZIP" "$VALIDATE"
+    # A loud warning, not a failure: Gatekeeper still accepts a notarized app
+    # online without the ticket, and a validation quirk must not block a release.
+    if xcrun stapler validate "$VALIDATE/Carafe.app"; then
+      echo "release: stapled ticket verified inside $ZIP"
+    else
+      echo "release: WARNING — stapler validate failed on the app extracted from $ZIP (ticket may be missing; first launch then needs network)" >&2
+    fi
+  fi
   (cd "$OUT" && shasum -a 256 "$ZIP_PREFIX-$VERSION.zip" > "$ZIP_PREFIX-$VERSION.zip.sha256")
   echo "release: $ZIP ($SIGNED; universal; carafe $VERSION, $CHANNEL channel)"
   exit 0

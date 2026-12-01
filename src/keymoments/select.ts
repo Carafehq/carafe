@@ -1,6 +1,7 @@
 import type { Chapter } from "./chapters";
 import { chapterOf } from "./chapters";
 import type { KeyMoment, KeyMomentSet, MomentKind } from "./extract";
+import { ownerFacingText } from "../handoff/pieces";
 
 export type TrimmedByKind = Partial<Record<Exclude<MomentKind, "goal">, number>>;
 export type TrimmedByChapter = Record<number, number>;
@@ -23,7 +24,7 @@ function stripPrefix(text: string): string {
 
 function displayText(moment: KeyMoment): string {
   if (moment.kind === "goal" || moment.kind === "ask" || moment.kind === "decision") {
-    return stripPrefix(moment.text.replace(/^→ \*\*([^*]+)\*\*\s*/, ""));
+    return ownerFacingText(stripPrefix(moment.text.replace(/^→ \*\*([^*]+)\*\*\s*/, "")));
   }
   return moment.text.replace(/^→ \*\*([^*]+)\*\*\s*/, "$1: ").trim();
 }
@@ -191,7 +192,7 @@ function candidatesFor(chapter: Chapter, moments: KeyMoment[], opts: ChapterSele
 
 export function selectChapterMoments(set: KeyMomentSet, chapters: Chapter[], budgetChars: number, opts: ChapterSelectOpts = {}): ChapterSelection {
   if (!chapters.length) return { selected: [], trimmedByKind: {}, trimmedByChapter: {} };
-  const assigned = set.moments.map((moment) => ({ ...moment, chapter: moment.kind === "rule" ? undefined : moment.kind === "wip" ? chapters.at(-1)!.index : chapterOf(chapters, moment.seq).index }));
+  const assigned = dedupeArtifactsByChapter(set.moments.map((moment) => ({ ...moment, chapter: moment.kind === "rule" ? undefined : moment.kind === "wip" ? chapters.at(-1)!.index : chapterOf(chapters, moment.seq).index })));
   const goals = assigned.filter((moment) => moment.kind === "goal");
   // Recaps are the session's own status reports and standing instructions are
   // rendered by the handoff's own section: neither competes for, nor consumes,
@@ -351,4 +352,22 @@ export function selectChapterMoments(set: KeyMomentSet, chapters: Chapter[], bud
   const droppedRules = rules.length - selectedRules.length;
   if (droppedRules > 0) trimmedByKind.rule = droppedRules;
   return { selected: selectedMoments, trimmedByKind, trimmedByChapter };
+}
+
+/** A PR-link can be emitted once by the source meta event and again by every
+ * paired `gh pr create` result. Within one chapter those are one artifact;
+ * retain the latest seq because it is the strongest completion evidence. */
+function dedupeArtifactsByChapter(moments: KeyMoment[]): KeyMoment[] {
+  const urlOf = (text: string): string | null => text.match(/https?:\/\/\S+/)?.[0]?.replace(/[)>.,]+$/, "") ?? null;
+  const latest = new Map<string, KeyMoment>();
+  const firstOrder: Array<KeyMoment | string> = [];
+  for (const moment of moments) {
+    const url = moment.kind === "artifact" ? urlOf(moment.text) : null;
+    if (!url || moment.chapter == null) { firstOrder.push(moment); continue; }
+    const key = `${moment.chapter}\0${moment.kind}\0${url}`;
+    const previous = latest.get(key);
+    if (!previous) { latest.set(key, moment); firstOrder.push(key); }
+    else if (moment.seq >= previous.seq) latest.set(key, moment);
+  }
+  return firstOrder.map((item) => typeof item === "string" ? latest.get(item)! : item).filter(Boolean);
 }

@@ -23,6 +23,7 @@ import {
   checkpointDir,
   collectWorkingSet,
   listCheckpoints,
+  listSessionCheckpoints,
   readCheckpointManifest,
   SKIP_NOT_REGULAR,
   snapshotFileAbs,
@@ -74,20 +75,21 @@ function sameFile(snapshot: WorkingFile, current: WorkingFile): boolean {
 }
 
 export function resolveCheckpointForSeq(store: CarafeStore, d: SessionDistillate, targetSeq: number, exec: ExecFn = realExec): { seq: number; dir: string; source: "local" | "git ref" } | null {
-  const candidates = listCheckpoints(store, d.tool, d.sessionId).filter((c) => c.seq <= targetSeq);
+  const ids = [d.sessionId, ...Object.keys(d.legacySeqOffsets ?? {})];
+  const candidates = ids.flatMap((id) => listCheckpoints(store, d.tool, id).map((c) => ({ ...c, id }))).filter((c) => c.seq <= targetSeq).sort((a, b) => a.seq - b.seq);
   const best = candidates[candidates.length - 1];
-  if (best) return { seq: best.seq, dir: checkpointDir(store, d.tool, d.sessionId, best.seq), source: "local" };
+  if (best) return { seq: best.seq, dir: checkpointDir(store, d.tool, best.id, best.seq), source: "local" };
   if (!d.cwd) return null;
-  const refs = listRefCheckpoints(d.cwd, d.tool, d.sessionId, exec).filter((c) => c.seq <= targetSeq);
+  const refs = ids.flatMap((id) => listRefCheckpoints(d.cwd!, d.tool, id, exec).map((c) => ({ ...c, id }))).filter((c) => c.seq <= targetSeq).sort((a, b) => a.seq - b.seq);
   const ref = refs[refs.length - 1];
   if (!ref) return null;
-  const dir = join(store.root, "state", d.tool, d.sessionId, `ref-${ref.seq}`);
+  const dir = join(store.root, "state", d.tool, ref.id, `ref-${ref.seq}`);
   materializeCheckpoint(d.cwd, ref.sha, dir, exec);
   return { seq: ref.seq, dir, source: "git ref" };
 }
 
 export function planUndo(store: CarafeStore, d: SessionDistillate, targetSeq: number, exec: ExecFn = realExec): UndoPlan {
-  const available = listCheckpoints(store, d.tool, d.sessionId).map((c) => c.seq);
+  const available = listSessionCheckpoints(store, d).map((c) => c.seq);
   const picked = resolveCheckpointForSeq(store, d, targetSeq);
   if (!picked) {
     return {
@@ -122,7 +124,7 @@ export function planUndo(store: CarafeStore, d: SessionDistillate, targetSeq: nu
   let pickedDir = picked.dir;
   let pickedSource = picked.source;
   if (!manifest && d.cwd) {
-    const ref = listRefCheckpoints(d.cwd, d.tool, d.sessionId, exec).find((c) => c.seq === picked.seq);
+    const ref = [d.sessionId, ...Object.keys(d.legacySeqOffsets ?? {})].flatMap((id) => listRefCheckpoints(d.cwd!, d.tool, id, exec).map((c) => ({ ...c, id }))).find((c) => c.seq === picked.seq);
     if (ref) {
       pickedDir = join(store.root, "state", d.tool, d.sessionId, `ref-${ref.seq}`);
       materializeCheckpoint(d.cwd, ref.sha, pickedDir, exec);

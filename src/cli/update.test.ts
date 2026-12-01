@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
 import { join, resolve } from "path";
 import {
-  cacheIsStale, channelOf, checksumFor, compareVersions, DEFAULT_REPO, preferredRelease, releaseRepo, updateAvailable, warningFromCache,
+  cacheIsStale, channelOf, checksumFor, compareVersions, DEFAULT_REPO, preferredRelease, refreshInstalledSkills, releaseRepo, updateAvailable, warningFromCache,
 } from "./update";
 import { CHANNEL, versionLine } from "../version";
 
@@ -151,4 +152,32 @@ test("public release ordering and unknown suffix rejection", () => {
   expect(updateAvailable("0.1.0", "0.1.1")).toBe(true);
   expect(updateAvailable("0.1.1", "0.1.0")).toBe(false);
   expect(versionLine("0.1.0", "darwin-arm64")).toBe("carafe 0.1.0 (darwin-arm64)");
+});
+
+describe("post-update skill refresh", () => {
+  test("the new binary refreshes an existing skill and does not create missing targets", () => {
+    const root = mkdtempSync(join(tmpdir(), "carafe-update-skills-"));
+    const oldHome = process.env.HOME;
+    const oldClaude = process.env.CARAFE_CLAUDE_HOME;
+    const oldCodex = process.env.CARAFE_CODEX_HOME;
+    const claude = join(root, ".claude", "skills", "carafe", "SKILL.md");
+    try {
+      process.env.HOME = root;
+      process.env.CARAFE_CLAUDE_HOME = join(root, ".claude");
+      process.env.CARAFE_CODEX_HOME = join(root, ".codex");
+      mkdirSync(join(root, ".claude", "skills", "carafe"), { recursive: true });
+      writeFileSync(claude, "<!-- carafe-skill v1 -->\nstale\n");
+      const wrapper = join(root, "new-carafe");
+      writeFileSync(wrapper, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} run ${JSON.stringify(join(process.cwd(), "src/cli/index.ts"))} "$@"\n`);
+      chmodSync(wrapper, 0o755);
+      refreshInstalledSkills(wrapper);
+      expect(readFileSync(claude, "utf8")).toContain("Search, resume, and hand off past AI coding sessions");
+      expect(existsSync(join(root, ".codex", "prompts", "carafe.md"))).toBe(false);
+    } finally {
+      if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+      if (oldClaude === undefined) delete process.env.CARAFE_CLAUDE_HOME; else process.env.CARAFE_CLAUDE_HOME = oldClaude;
+      if (oldCodex === undefined) delete process.env.CARAFE_CODEX_HOME; else process.env.CARAFE_CODEX_HOME = oldCodex;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

@@ -4,7 +4,7 @@ export const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "answers", "branch", "budget", "budgets", "chapter", "command", "cwd", "dir",
   "extractor", "file", "handoff-storage", "host", "interval", "kind", "limit",
   "materialize", "max-chars", "min-events", "model", "out", "per-cwd", "port",
-  "prompt", "remote", "seq", "session", "since", "tier", "to", "to-seq", "tool",
+  "prompt", "remote", "seq", "session", "since", "tier", "to", "to-seq", "tool", "for", "note",
   "workspace", "n",
 ]);
 

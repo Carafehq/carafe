@@ -14,7 +14,8 @@ describe("watch status file", () => {
     const store = join(root, ".carafe");
     expect(readWatchStatus(store)).toBeNull();
     const status = newWatchStatus(10_000, "2026-09-03T10:00:00.000Z", 4242);
-    status.ticks = 3; status.indexBacklog = 37; status.lastIndexed = { tool: "claude-code", id: "abc", title: "Acme 1.0", at: "2026-09-03T10:00:00.000Z" };
+    expect(status.searchBacklog).toBeNull();
+    status.ticks = 3; status.indexBacklog = 37; status.searchBacklog = 19; status.lastIndexed = { tool: "claude-code", id: "abc", title: "Acme 1.0", at: "2026-09-03T10:00:00.000Z" };
     writeWatchStatus(store, status);
     const read = readWatchStatus(store);
     expect(read).toEqual(status);
@@ -33,9 +34,12 @@ describe("watch status file", () => {
     expect(before).toContain("service file: missing");
     expect(before).toContain("last tick: unknown");
     expect(before).toContain("index backlog: unknown");
+    expect(before).toContain("search backlog: computing…");
 
     const status = newWatchStatus(10_000, new Date(Date.now() - 12_000).toISOString(), 4242);
-    status.indexBacklog = 37; status.indexed = 5;
+    writeWatchStatus(join(root, ".carafe"), status);
+    expect(formatServiceStatus(statusService({ home: root, serviceDir, runner, platform: "darwin" }))).toContain("search backlog: computing…");
+    status.indexBacklog = 37; status.searchBacklog = 19; status.indexed = 5;
     writeWatchStatus(join(root, ".carafe"), status);
     const after = statusService({ home: root, serviceDir, runner, platform: "darwin" });
     expect(after.watch?.indexBacklog).toBe(37);
@@ -43,6 +47,7 @@ describe("watch status file", () => {
     const text = formatServiceStatus(after);
     expect(text).toMatch(/last tick: 1\ds ago/);
     expect(text).toContain("index backlog: 37 sessions");
+    expect(text).toContain("search backlog: 19 sessions");
     expect(text).toContain("indexed this run: 5");
 
     status.indexBacklog = 0;

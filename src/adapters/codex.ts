@@ -12,7 +12,99 @@ import { CODEX_UNKNOWN_MODEL, codexUsageByModel } from "../query/usage";
 
 export const TOOL = "codex";
 const ROOT = () => join(process.env.CARAFE_CODEX_ROOT ?? join(process.env.HOME!, ".codex"), "sessions");
-const FILE_RE = /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)\.jsonl$/;
+const FILE_RE = /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)\.jsonl(?:\.zst)?$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Filename-only pagination hints. Discovery uses this without opening files. */
+export function codexFilenameThreadId(sessionId: string): string | null {
+  if (UUID_RE.test(sessionId)) return sessionId;
+  const m = sessionId.match(/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_.+$/i);
+  return m?.[1] ?? null;
+}
+
+export function codexFilenameTimestamp(path: string): string {
+  const name = path.split("/").at(-1) ?? path;
+  return name.match(/^rollout-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})-/)?.[1] ?? "";
+}
+
+/** The path identity that survives Codex replacing JSONL with JSONL.zst. */
+export function codexLogicalSourcePath(path: string): string {
+  return path.endsWith(".jsonl.zst") ? path.slice(0, -".zst".length) : path;
+}
+
+export function codexIsCompressedPath(path: string): boolean { return path.endsWith(".jsonl.zst"); }
+
+export type CodexRenderedRole = "system" | "user" | "assistant";
+export interface CodexTwins { user: Set<string>; assistant: Set<string> }
+
+/** Whitespace-insensitive identity for the two native copies of one message. */
+export const normalizedCodexText = (text: string): string => text.replace(/\s+/g, " ").trim();
+
+/** The text carried by an event_msg or a response_item message. */
+export function codexMessageText(obj: any): string {
+  const p = obj?.payload ?? obj ?? {};
+  if (typeof p.message === "string") return p.message;
+  if (Array.isArray(p.content)) return p.content
+    .map((part: any) => typeof part?.text === "string" ? part.text : "")
+    .filter(Boolean)
+    .join("\n");
+  return typeof p.text === "string" ? p.text : "";
+}
+
+/** Canonical synthetic response_item message shape used by the benchmark. */
+export function codexMessageRecord(role: "user" | "developer" | "assistant", text: string): Record<string, unknown> {
+  return { type: "message", role, content: [{ type: role === "assistant" ? "output_text" : "input_text", text }] };
+}
+
+/** Tool output text, including Codex's newer input_text output parts. */
+export function codexResultText(obj: any): string {
+  const p = obj?.payload ?? obj ?? {};
+  const value = p.output ?? p.result ?? p.content;
+  if (Array.isArray(value)) return value
+    .map((part: any) => typeof part?.text === "string" ? part.text : typeof part === "string" ? part : "")
+    .filter(Boolean)
+    .join("\n");
+  return typeof value === "string" ? value : value == null ? "" : JSON.stringify(value);
+}
+
+/** Codex context injected under the owner's role, rather than typed by the owner. */
+export const CODEX_INJECTED_RE = /^\s*(?:<(?!image\b)|#\s*AGENTS\.md instructions\b)/i;
+
+/** Event_msg copies are the canonical copy when a response_item twin exists. */
+export function codexTwins(objects: readonly any[]): CodexTwins {
+  const twins: CodexTwins = { user: new Set(), assistant: new Set() };
+  for (const obj of objects) {
+    if (obj?.type !== "event_msg") continue;
+    const p = obj.payload ?? {};
+    if (typeof p.message !== "string") continue;
+    if (p.type === "user_message") twins.user.add(normalizedCodexText(p.message));
+    else if (p.type === "agent_message") twins.assistant.add(normalizedCodexText(p.message));
+  }
+  return twins;
+}
+
+/** Render a Codex message by its native shape and role, never stored `kind`. */
+export function codexRenderedRole(obj: any, twins: CodexTwins): CodexRenderedRole | null {
+  const p = obj?.payload ?? {};
+  if (obj?.type === "event_msg") {
+    if (!codexMessageText(obj).trim()) return null;
+    if (p.type === "user_message") return "user";
+    if (p.type === "agent_message") return "assistant";
+    return null;
+  }
+  // Stored fixtures may retain the response_item payload as the raw record;
+  // recognize both the native envelope and that payload-shaped form.
+  if (p.type !== "message" || typeof p.role !== "string") return null;
+  const text = codexMessageText(obj).trim();
+  if (!text) return null;
+  if (p.role === "developer" || p.role === "system") return "system";
+  if (p.role === "user") {
+    if (CODEX_INJECTED_RE.test(text)) return "system";
+    return twins.user.has(normalizedCodexText(text)) ? null : "user";
+  }
+  if (p.role === "assistant") return twins.assistant.has(normalizedCodexText(text)) ? null : "assistant";
+  return null;
+}
 
 function walk(dir: string, out: SourceFile[]): void {
   let entries: string[] = [];
@@ -22,14 +114,17 @@ function walk(dir: string, out: SourceFile[]): void {
     let st; try { st = statSync(p); } catch { continue; }
     if (st.isDirectory()) { walk(p, out); continue; }
     const m = e.match(FILE_RE);
-    if (m) out.push({ tool: TOOL, sessionId: m[1]!, path: p, size: st.size, mtimeMs: st.mtimeMs });
+    if (m) out.push({ tool: TOOL, sessionId: m[1]!, path: p, size: st.size, mtimeMs: st.mtimeMs, ...(e.endsWith(".jsonl.zst") ? { compressed: true } : {}) });
   }
 }
 
 export function discover(): SourceFile[] {
   const out: SourceFile[] = [];
   walk(ROOT(), out);
-  return out;
+  // Compression is an atomic replacement in normal operation, but while it
+  // is in flight both names can be visible. The plain source is authoritative.
+  const plain = new Set(out.filter((f) => !f.compressed).map((f) => codexLogicalSourcePath(f.path)));
+  return out.filter((f) => !f.compressed || !plain.has(codexLogicalSourcePath(f.path)));
 }
 
 function kindOf(t: string, payloadType: string | undefined, role?: string): string {
@@ -65,10 +160,7 @@ export function codexUserText(obj: any): string | null {
   const pt = typeof p.type === "string" ? p.type : undefined;
   if (t === "event_msg" && pt === "user_message" && typeof p.message === "string") return p.message;
   if (t === "response_item" && pt === "message" && p.role === "user" && Array.isArray(p.content)) {
-    return p.content
-      .filter((part: any) => part?.type === "input_text" && typeof part.text === "string")
-      .map((part: any) => part.text as string)
-      .join("\n");
+    return codexMessageText(obj);
   }
   return null;
 }
@@ -105,6 +197,9 @@ export function parseFile(text: string): ParsedSession {
     originator: null, sourceKind: null, usageByModel: {}, parseErrors: 0,
   };
   let model = CODEX_UNKNOWN_MODEL;
+  let codexThreadId: string | undefined;
+  let codexHistoryMode: string | undefined;
+  let codexHistoryBase: ParsedSession["codexHistoryBase"];
   const picker = new TitlePicker();
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
@@ -114,7 +209,18 @@ export function parseFile(text: string): ParsedSession {
     const p = obj.payload ?? {};
     const pt: string | undefined = typeof p.type === "string" ? p.type : undefined;
     if (t === "session_meta") {
-      if (typeof p.id === "string") s.internalSessionId = p.id;
+      const sessionId = typeof p.id === "string" ? p.id : typeof p.session_id === "string" ? p.session_id : undefined;
+      if (sessionId) s.internalSessionId = sessionId;
+      if (typeof p.history_mode === "string") codexHistoryMode = p.history_mode;
+      const base = p.history_base;
+      if (base && typeof base === "object" && typeof base.thread_id === "string") {
+        codexHistoryBase = {
+          threadId: base.thread_id,
+          ...(Number.isSafeInteger(base.end_ordinal_exclusive) ? { endOrdinalExclusive: base.end_ordinal_exclusive } : {}),
+          ...(Number.isSafeInteger(base.end_byte_offset) ? { endByteOffset: base.end_byte_offset } : {}),
+        };
+      }
+      codexThreadId = codexHistoryBase?.threadId ?? sessionId ?? codexThreadId;
       if (typeof p.cwd === "string") s.cwd = p.cwd;
       if (typeof p.originator === "string") s.originator = p.originator;
       if (typeof p.source === "string") s.sourceKind = p.source;
@@ -150,5 +256,8 @@ export function parseFile(text: string): ParsedSession {
   // token_count info.total_token_usage is session-CUMULATIVE: a call's usage
   // is the growth since the previous reading, never the sum (query/usage.ts).
   s.usageByModel = codexUsageByModel(s.events.map((e) => e.raw));
+  s.codexThreadId = codexThreadId;
+  s.codexHistoryMode = codexHistoryMode;
+  s.codexHistoryBase = codexHistoryBase;
   return s;
 }

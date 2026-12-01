@@ -16,6 +16,7 @@ import type { CarafeStore } from "../format/store";
 import { atomicWriteFileSync } from "../format/store";
 import { realExec, type ExecFn } from "../exec";
 import { checkpointSyncEnabled } from "./sync";
+import { appendCheckpointEvent } from "../board/observe";
 import { protectedFolderGate, type ProtectedFolderGate } from "./protected-folders";
 import {
   checkpointRef,
@@ -541,6 +542,7 @@ function takeCheckpointAt(
       version: VERSION,
     };
     writeFileSync(manifestPath(dir), JSON.stringify(manifest, null, 2));
+    appendCheckpointEvent(store.root, d, { seq, path: dir });
     if (!opts.manual) recordRecent(store, d.cwd, d.tool, d.sessionId, now);
     const mirroredRef = opts.noSync ? undefined : syncAfterCheckpoint(store, d, manifest, writeExec, set.files);
     return { dir, manifest, ...(mirroredRef ? { mirroredRef } : {}) };
@@ -614,6 +616,16 @@ export function listCheckpoints(store: CarafeStore, tool: string, sessionId: str
     out.push({ seq: m.seq, ts: m.ts, takenAt: m.takenAt, fileCount: m.fileCount, totalBytes: m.totalBytes, gitHead: m.gitHead });
   }
   return out.sort((a, b) => a.seq - b.seq);
+}
+
+/** Old paginated page ids remain valid lookup keys after their distillate is
+ * superseded. Runtime aliases are supplied by findSession. */
+export function listSessionCheckpoints(store: CarafeStore, d: SessionDistillate): Array<{ seq: number; ts: string | null; takenAt: string; fileCount: number; totalBytes: number; gitHead: string | null }> {
+  const bySeq = new Map<number, { seq: number; ts: string | null; takenAt: string; fileCount: number; totalBytes: number; gitHead: string | null }>();
+  for (const id of [d.sessionId, ...Object.keys(d.legacySeqOffsets ?? {})]) {
+    for (const row of listCheckpoints(store, d.tool, id)) if (!bySeq.has(row.seq)) bySeq.set(row.seq, row);
+  }
+  return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
 }
 
 export function checkpointManifestForSeq(store: CarafeStore, tool: string, sessionId: string, seq: number): { dir: string; manifest: CheckpointManifest } | null {

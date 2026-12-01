@@ -36,6 +36,10 @@ describe("deriveTitle / injected blocks", () => {
       .toBe("Add a copy button to the handoff panel");
   });
 
+  test("a rules preamble yields the brief heading instead of harness boilerplate", () => {
+    expect(deriveTitle("Rules:\nDo NOT read any agent state.\n\n# Brief: repair the search index")).toBe("Brief: repair the search index");
+  });
+
   test("an injected block followed by the owner's real sentence keeps the sentence", () => {
     expect(deriveTitle(`${ENV}\nPlease add a copy button to the handoff panel.`))
       .toBe("Please add a copy button to the handoff panel.");
@@ -95,6 +99,12 @@ describe("codex adapter", () => {
     ].join("\n"));
     expect(s.internal).toBe(true);
     expect(s.firstUserText).toBeNull();
+  });
+
+  test("a leading codex_internal_context block never becomes the title", () => {
+    const s = parseCodex(userItem("2026-09-19T16:11:02Z", "<codex_internal_context>compaction machinery</codex_internal_context>"));
+    expect(s.firstUserText).toBeNull();
+    expect(isInjectedBlock("<codex_internal_context>compaction machinery</codex_internal_context>")).toBe(true);
   });
 
   test("a normal session is never marked internal", () => {

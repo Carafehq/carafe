@@ -14,6 +14,7 @@ import type { CarafeStore } from "./store";
 import { readSession } from "./sessions";
 import { readdirSync, readFileSync } from "fs";
 import { join } from "path";
+import { AmbiguousSessionIdError, findSession } from "../query/sessions";
 
 export interface RecomputedFields {
   title: string | null;
@@ -29,6 +30,23 @@ export interface RecomputedFields {
   codexToolTitle: string | null;
   /** Last highest-priority Claude Code title event targeting this session. */
   ccTitle: string | null;
+}
+
+/** Resolve the id captured in a handoff opener using the store's normal
+ * session resolver. A missing or ambiguous prefix is deliberately retained as
+ * raw input: choosing one of several sessions would corrupt the relation. */
+export function resolveHandoffSourceId(
+  store: CarafeStore,
+  rawId: string | null | undefined,
+): { id: string; resolved: boolean } | null {
+  if (!rawId) return null;
+  try {
+    const source = findSession(store, rawId);
+    return source ? { id: source.sessionId, resolved: true } : { id: rawId, resolved: false };
+  } catch (error) {
+    if (error instanceof AmbiguousSessionIdError) return { id: rawId, resolved: false };
+    return { id: rawId, resolved: false };
+  }
 }
 
 export function recomputeFields(tool: string, events: CarafeEvent[], sessionIds: readonly string[] = []): RecomputedFields {

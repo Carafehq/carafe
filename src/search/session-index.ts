@@ -17,12 +17,12 @@ import { extractMoments } from "../keymoments/extract";
 import { momentLabel, selectChapterMoments } from "../keymoments/select";
 import { commandOf, failExcerpt, normalizeSentence, type SignalContext, type ToolRun } from "../keymoments/signals";
 import { ftsQuery } from "./fts-query";
-import { listSessions } from "../query/sessions";
 
 const ROW_BODY_CAP = 60_000;
 const DEFAULT_MOMENT_BUDGET = 20_000;
 // Bumped whenever the detectors or the relations change: the index caches their output.
-export const SESSION_INDEX_SCHEMA_VERSION = "8";
+// 9: `runs` is keyed by rowid, not by seq — one assistant turn can hold several tool calls.
+export const SESSION_INDEX_SCHEMA_VERSION = "9";
 
 const RELATION_TABLES = ["chapters", "blocks", "block_files", "runs", "moments", "moment_files", "entities"] as const;
 export const SESSION_INDEX_TABLES = ["docs", ...RELATION_TABLES, "meta"] as const;
@@ -191,8 +191,10 @@ function createRelations(db: Database): void {
     block_idx INTEGER NOT NULL, file TEXT NOT NULL, basename TEXT NOT NULL,
     touches INTEGER NOT NULL, edited INTEGER NOT NULL
   )`);
+  // Several runs can share one seq: a Claude Code assistant record with parallel
+  // tool calls is one trace event, and each call is its own run. Keyed by rowid.
   db.run(`CREATE TABLE IF NOT EXISTS runs (
-    seq INTEGER PRIMARY KEY, block_idx INTEGER NOT NULL, chapter_idx INTEGER NOT NULL,
+    seq INTEGER NOT NULL, block_idx INTEGER NOT NULL, chapter_idx INTEGER NOT NULL,
     family TEXT NOT NULL, command TEXT NOT NULL, ok INTEGER NOT NULL, excerpt TEXT NOT NULL
   )`);
   db.run(`CREATE TABLE IF NOT EXISTS moments (
@@ -209,6 +211,7 @@ function createRelations(db: Database): void {
   db.run(`CREATE INDEX IF NOT EXISTS block_files_basename ON block_files(basename)`);
   db.run(`CREATE INDEX IF NOT EXISTS moment_files_basename ON moment_files(basename)`);
   db.run(`CREATE INDEX IF NOT EXISTS runs_family_ok ON runs(family, ok)`);
+  db.run(`CREATE INDEX IF NOT EXISTS runs_seq ON runs(seq)`);
   db.run(`CREATE INDEX IF NOT EXISTS moments_kind_chapter ON moments(kind, chapter_idx)`);
   db.run(`CREATE INDEX IF NOT EXISTS entities_kind_value ON entities(kind, value)`);
 }
@@ -522,13 +525,25 @@ export function sessionIndexesSize(store: CarafeStore): number {
  * 355 (~120 MB). */
 export const BACKFILL_DEFAULTS = { sinceDays: 90, minEvents: 40, perCwd: 12 } as const;
 
+function storedSessionsForBackfill(store: CarafeStore): SessionDistillate[] {
+  const sessions: SessionDistillate[] = [];
+  try {
+    for (const tool of readdirSync(join(store.root, "distillate"))) {
+      for (const name of readdirSync(join(store.root, "distillate", tool)).filter((entry) => entry.endsWith(".json"))) {
+        try { sessions.push(JSON.parse(readFileSync(join(store.root, "distillate", tool, name), "utf8")) as SessionDistillate); } catch { /* skip one */ }
+      }
+    }
+  } catch { /* empty store */ }
+  return sessions.sort((a, b) => (b.lastActivityTs ?? b.endTs ?? b.startTs ?? "").localeCompare(a.lastActivityTs ?? a.endTs ?? a.startTs ?? ""));
+}
+
 /** Which sessions deserve an index, newest first. `everything` lifts every bound. */
 export function planSessionIndexBackfill(store: CarafeStore, opts: SessionIndexBackfillOptions = {}): SessionIndexBackfillPlan {
   const everything = opts.everything === true;
   const minEvents = Math.max(0, opts.minEvents ?? (everything ? 0 : BACKFILL_DEFAULTS.minEvents));
   const sinceDays = opts.sinceDays ?? (everything ? null : BACKFILL_DEFAULTS.sinceDays);
   const perCwd = opts.perCwd ?? (everything ? null : BACKFILL_DEFAULTS.perCwd);
-  const sessions = listSessions(store); // newest first
+  const sessions = storedSessionsForBackfill(store); // newest first
   // Anchor relative filters to captured data, not the wall clock: the same
   // store produces the same backfill plan. Tests may inject an explicit anchor.
   const latestCapturedMs = sessions.reduce((latest, session) => {
@@ -593,10 +608,18 @@ export class SessionIndex {
     this.existed = existsSync(this.path);
     mkdirSync(dirname(this.path), { recursive: true });
     this.db = new Database(this.path, { create: true });
-    this.db.run(`PRAGMA journal_mode = WAL`);
+    this.db.run(`PRAGMA busy_timeout = 3000`);
     if (!metaShapeIsCurrent(this.db)) dropRelations(this.db);
+    this.db.run(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
     this.db.run(`CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(startSeq UNINDEXED, endSeq UNINDEXED, firstLine, body, tokenize = 'porter unicode61')`);
-    createRelations(this.db);
+    const storedBuiltWith = (this.db.query(`SELECT value FROM meta WHERE key = 'builtWith'`).get() as { value?: string } | null)?.value;
+    // A stale index is a read-only candidate until reindex() is explicitly
+    // called. In particular, do not add the current schema's relations while
+    // `carafe ask --no-build` or the UI opens a legacy file.
+    if (!this.existed || storedBuiltWith == null || storedBuiltWith === SESSION_INDEX_SCHEMA_VERSION) {
+      this.db.run(`PRAGMA journal_mode = WAL`);
+      createRelations(this.db);
+    }
   }
 
   private meta(): Record<string, string> {
@@ -620,17 +643,14 @@ export class SessionIndex {
     return counts;
   }
 
-  reindex(opts: { force?: boolean; events?: CarafeEvent[] } = {}): SessionIndexBuildResult {
+  reindex(opts: { force?: boolean; events?: CarafeEvent[]; /** @internal test seam */ failAfterInserts?: number } = {}): SessionIndexBuildResult {
     if (!opts.force && !this.isStale()) {
       const counts = this.counts();
       return { rebuilt: false, rows: counts.docs, counts };
     }
 
     const oldMeta = this.meta();
-    if (oldMeta.builtWith !== SESSION_INDEX_SCHEMA_VERSION) {
-      dropRelations(this.db);
-      createRelations(this.db);
-    }
+    const migrating = oldMeta.builtWith !== SESSION_INDEX_SCHEMA_VERSION;
     const events = opts.events ?? readSession(this.store, this.session.tool, this.session.sessionId);
     const pieces = extractPieces(events, {}, {});
     const blocks = buildBlocks(events, pieces);
@@ -639,22 +659,33 @@ export class SessionIndex {
     const selected = new Set(selectChapterMoments(set, chapters, DEFAULT_MOMENT_BUDGET).selected.map(momentKey));
     const blockFiles = groupedFiles(events, blocks, set.context);
 
-    const insertDoc = this.db.query(`INSERT INTO docs (startSeq, endSeq, firstLine, body) VALUES (?, ?, ?, ?)`);
-    const insertChapter = this.db.query(`INSERT INTO chapters
-      (idx, start_seq, end_seq, start_ts, end_ts, branch, cwd, boundary, strength, turns, tool_calls, chars, tokens, commits, failures, decisions, deadends)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-    const insertBlock = this.db.query(`INSERT INTO blocks (idx, chapter_idx, start_seq, end_seq, first_line, tool_calls, chars) VALUES (?, ?, ?, ?, ?, ?, ?)`);
-    const insertBlockFile = this.db.query(`INSERT INTO block_files (block_idx, file, basename, touches, edited) VALUES (?, ?, ?, ?, ?)`);
-    const insertRun = this.db.query(`INSERT INTO runs (seq, block_idx, chapter_idx, family, command, ok, excerpt) VALUES (?, ?, ?, ?, ?, ?, ?)`);
-    const insertMoment = this.db.query(`INSERT INTO moments (seq, end_seq, kind, chapter_idx, block_idx, text, note, selected) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
-    const insertMomentFile = this.db.query(`INSERT INTO moment_files (seq, file, basename) VALUES (?, ?, ?)`);
-    const insertEntity = this.db.query(`INSERT INTO entities (kind, value, first_seq, last_seq, count) VALUES (?, ?, ?, ?, ?)`);
-    const insertMeta = this.db.query(`INSERT INTO meta (key, value) VALUES (?, ?)`);
-
     const rebuild = this.db.transaction(() => {
+      // Schema migration is part of the same transaction as the replacement.
+      // SQLite rolls back both the DDL and the rows if any later insert fails.
+      if (migrating) {
+        dropRelations(this.db);
+        createRelations(this.db);
+      }
       this.db.run(`DELETE FROM docs`);
       for (const table of RELATION_TABLES) this.db.run(`DELETE FROM ${table}`);
       this.db.run(`DELETE FROM meta`);
+
+      const insertDoc = this.db.query(`INSERT INTO docs (startSeq, endSeq, firstLine, body) VALUES (?, ?, ?, ?)`);
+      const insertChapter = this.db.query(`INSERT INTO chapters
+        (idx, start_seq, end_seq, start_ts, end_ts, branch, cwd, boundary, strength, turns, tool_calls, chars, tokens, commits, failures, decisions, deadends)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      const insertBlock = this.db.query(`INSERT INTO blocks (idx, chapter_idx, start_seq, end_seq, first_line, tool_calls, chars) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+      const insertBlockFile = this.db.query(`INSERT INTO block_files (block_idx, file, basename, touches, edited) VALUES (?, ?, ?, ?, ?)`);
+      const insertRun = this.db.query(`INSERT INTO runs (seq, block_idx, chapter_idx, family, command, ok, excerpt) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+      const insertMoment = this.db.query(`INSERT INTO moments (seq, end_seq, kind, chapter_idx, block_idx, text, note, selected) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+      const insertMomentFile = this.db.query(`INSERT INTO moment_files (seq, file, basename) VALUES (?, ?, ?)`);
+      const insertEntity = this.db.query(`INSERT INTO entities (kind, value, first_seq, last_seq, count) VALUES (?, ?, ?, ?, ?)`);
+      const insertMeta = this.db.query(`INSERT INTO meta (key, value) VALUES (?, ?)`);
+      let inserts = 0;
+      const maybeFail = (): void => {
+        inserts++;
+        if (opts.failAfterInserts != null && inserts >= opts.failAfterInserts) throw new Error("injected index build failure");
+      };
 
       let pieceIndex = 0;
       for (const block of blocks) {
@@ -664,7 +695,7 @@ export class SessionIndex {
           lines.push(...pieces[pieceIndex]!.lines);
           pieceIndex++;
         }
-        insertDoc.run(block.startSeq, block.endSeq, block.firstLine, lines.join("\n").slice(0, ROW_BODY_CAP));
+        insertDoc.run(block.startSeq, block.endSeq, block.firstLine, lines.join("\n").slice(0, ROW_BODY_CAP)); maybeFail();
       }
 
       for (const chapter of chapters) {
@@ -672,15 +703,15 @@ export class SessionIndex {
         insertChapter.run(chapter.index, chapter.startSeq, chapter.endSeq, chapter.startTs, chapter.endTs,
           chapter.branch, chapter.cwd, chapter.boundary, chapter.strength, chapter.turns,
           chapter.toolCalls, chapter.chars, chapter.tokens ?? null, chapter.commits,
-          chapter.failures, chapter.decisions, deadends);
+          chapter.failures, chapter.decisions, deadends); maybeFail();
       }
 
       for (let index = 0; index < blocks.length; index++) {
         const block = blocks[index]!;
         const chapter = chapterOf(chapters, block.startSeq);
-        insertBlock.run(index, chapter.index, block.startSeq, block.endSeq, block.firstLine, block.toolCalls, block.chars);
+        insertBlock.run(index, chapter.index, block.startSeq, block.endSeq, block.firstLine, block.toolCalls, block.chars); maybeFail();
         for (const [file, stats] of [...blockFiles[index]!.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-          insertBlockFile.run(index, file, basename(file), stats.touches, stats.edited ? 1 : 0);
+          insertBlockFile.run(index, file, basename(file), stats.touches, stats.edited ? 1 : 0); maybeFail();
         }
       }
 
@@ -694,7 +725,7 @@ export class SessionIndex {
         if (!run.command || !run.family) continue;
         const chapter = chapterOf(chapters, run.toolSeq);
         const excerpt = resultExcerpt(run);
-        insertRun.run(run.toolSeq, run.blockIndex, chapter.index, run.family, run.command, run.failed ? 0 : 1, excerpt);
+        insertRun.run(run.toolSeq, run.blockIndex, chapter.index, run.family, run.command, run.failed ? 0 : 1, excerpt); maybeFail();
         addEntity(entities, "command", run.family, run.toolSeq);
         const branch = branchFromCommand(run.command);
         if (branch) addEntity(entities, "branch", branch, run.toolSeq);
@@ -713,7 +744,7 @@ export class SessionIndex {
         const chapter = chapterOf(chapters, moment.seq);
         const blockIndex = blockIndexFor(blocks, moment.seq);
         const kind = moment.kind === "deadend" ? "deadend" : moment.kind === "goal" ? "goal" : momentLabel(moment);
-        insertMoment.run(moment.seq, moment.endSeq ?? null, kind, chapter.index, blockIndex, moment.text, moment.note ?? null, selected.has(momentKey(moment)) ? 1 : 0);
+        insertMoment.run(moment.seq, moment.endSeq ?? null, kind, chapter.index, blockIndex, moment.text, moment.note ?? null, selected.has(momentKey(moment)) ? 1 : 0); maybeFail();
         // A moment's own window names files only when it spans tool calls (dead ends,
         // breakthroughs). A user turn, decision or rule is one event with no files of
         // its own, yet the files worked on in that turn are exactly what a later
@@ -735,7 +766,7 @@ export class SessionIndex {
           const key = `${moment.seq}\0${file}`;
           if (insertedMomentFiles.has(key)) continue;
           insertedMomentFiles.add(key);
-          insertMomentFile.run(moment.seq, file, basename(file));
+          insertMomentFile.run(moment.seq, file, basename(file)); maybeFail();
         }
         if (moment.kind === "rule") {
           for (const term of normalizeSentence(moment.text).split(/\s+/).filter((value) => value.length >= 3)) addEntity(entities, "rule-term", term, moment.seq);
@@ -744,11 +775,11 @@ export class SessionIndex {
 
       for (const [key, value] of [...entities.entries()].sort(([a], [b]) => a.localeCompare(b))) {
         const split = key.indexOf("\0");
-        insertEntity.run(key.slice(0, split), key.slice(split + 1), value.firstSeq, value.lastSeq, value.count);
+        insertEntity.run(key.slice(0, split), key.slice(split + 1), value.firstSeq, value.lastSeq, value.count); maybeFail();
       }
       const endTs = this.session.endTs ?? "";
       const metadata: Array<[string, string]> = [["eventCount", String(this.session.eventCount)], ["endTs", endTs], ["builtWith", SESSION_INDEX_SCHEMA_VERSION], ["builtAt", endTs]];
-      for (const [key, value] of metadata) insertMeta.run(key, value);
+      for (const [key, value] of metadata) { insertMeta.run(key, value); maybeFail(); }
     });
     rebuild();
     const counts = this.counts();
@@ -822,7 +853,7 @@ export class SessionIndex {
       r.family, r.command, r.ok, r.excerpt,
       c.start_seq AS chapterStartSeq, c.end_seq AS chapterEndSeq, c.branch, c.cwd
       FROM runs r JOIN chapters c ON c.idx = r.chapter_idx ${where(runWhere)}
-      ORDER BY r.chapter_idx DESC, r.seq ASC LIMIT $limit`).all(runParams) as Array<Record<string, unknown>>;
+      ORDER BY r.chapter_idx DESC, r.seq ASC, r.rowid ASC LIMIT $limit`).all(runParams) as Array<Record<string, unknown>>;
     const toRow = (row: Record<string, unknown>): AskRow => ({
       type: row.type as AskRow["type"], seq: Number(row.seq), endSeq: row.endSeq == null ? null : Number(row.endSeq),
       kind: row.kind == null ? null : String(row.kind), chapterIdx: Number(row.chapterIdx), blockIdx: Number(row.blockIdx),

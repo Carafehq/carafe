@@ -51,8 +51,8 @@ export interface SignalContext {
 }
 
 const RICH_FAIL_RE = /error TS\d|Traceback \(most recent call last\)|\bfatal:|\bnpm ERR!|\bAssertionError\b|\bFAIL\b|panic:|✗|✖/;
-const EXIT_FAIL_RE = /\bexit(?:ed with)? code [1-9]\d*\b/i;
-const SUCCESS_RE = /\bexit(?:ed with)? code 0\b|\b0 failed\b/i;
+const EXIT_FAIL_RE = /\bexit(?:ed)?(?:\s+with)?\s+code\s*:?\s*[1-9]\d*\b/i;
+const SUCCESS_RE = /\bexit(?:ed)?(?:\s+with)?\s+code\s*:?\s*0\b|\b0 failed\b/i;
 const HARNESS_ERROR_RE = /<tool_use_error>|Permission for this action was denied|The user doesn't want to proceed/i;
 
 const unescapeJson = (s: string): string =>
@@ -72,16 +72,53 @@ export function commandOf(line: string): string | null {
     if (Array.isArray(value) && value.every((part) => typeof part === "string")) return flatten(value.join(" "));
     return null;
   };
+  const execProgram = (program: string): string | null => {
+    const source = program.replace(/\\n/g, "\n").replace(/\\r/g, "\r").replace(/\\t/g, "\t").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+    const literal = /tools\.exec_command\(\s*\{[\s\S]*?\bcmd\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)/.exec(source)?.[1];
+    if (!literal) return null;
+    if (literal.startsWith('"')) { try { return flatten(JSON.parse(literal) as string); } catch { /* fall through */ } }
+    return flatten(literal.slice(1, -1).replace(/\\n/g, " ").replace(/\\t/g, " ").replace(/\\"/g, '"'));
+  };
   try {
-    const parsed = JSON.parse(rest) as Record<string, unknown>;
+    const parsed = JSON.parse(rest) as Record<string, unknown> | string;
+    if (typeof parsed === "string") return execProgram(parsed);
     const command = commandValue(parsed?.cmd ?? parsed?.command);
     if (command != null) return command;
+    if (typeof parsed?.input === "string") {
+      const nested = execProgram(parsed.input);
+      if (nested) return nested;
+    }
   } catch { /* clipped legacy lines fall through */ }
+  const fromExec = execProgram(rest.replace(/^"|"$/g, ""));
+  if (fromExec) return fromExec;
   const stringField = /"(?:cmd|command)"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(rest);
   return stringField?.[1] != null ? unescapeJson(stringField[1]) : null;
 }
 
 const RUNNERS = new Set(["bun", "npm", "npx", "pnpm", "yarn", "cargo", "go", "python", "pytest", "make", "git", "gh", "node", "deno", "tsc", "vitest", "jest"]);
+
+/** Test evidence is intentionally stricter than command-family evidence. A
+ * path such as `always-prioritize-astra.md` or output text saying "tests
+ * green" is not a test run. */
+export function isTestCommand(command: string): boolean {
+  const segments = command.split(/&&|\|\||[;|]/).map((segment) => segment.trim()).filter(Boolean);
+  for (const raw of segments) {
+    const segment = raw.replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s*)+/, "").trim();
+    const tokens = segment.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g)?.map((token) => token.replace(/^['"]|['"]$/g, "")) ?? [];
+    if (!tokens.length) continue;
+    const first = (tokens[0] ?? "").replace(/^.*\//, "").toLowerCase();
+    const args = tokens.slice(1).filter((token) => !token.startsWith("-"));
+    const commandWord = args[0]?.toLowerCase();
+    const testWord = commandWord === "run" ? args[1]?.toLowerCase() : commandWord;
+    if (["pytest", "vitest", "jest"].includes(first)) return true;
+    if (first === "python" && tokens.some((token, index) => index > 0 && token.toLowerCase() === "-m" && tokens[index + 1]?.toLowerCase() === "pytest")) return true;
+    if (["bun", "npm", "pnpm", "yarn", "deno", "go", "cargo", "make", "npx"].includes(first)) {
+      if (first === "npx" && ["vitest", "jest", "mocha", "ava"].includes(commandWord ?? "")) return true;
+      if (testWord === "test" || !!testWord && /^(?:test|tests)(?::|-|$)/.test(testWord)) return true;
+    }
+  }
+  return false;
+}
 
 export function commandFamily(command: string): string {
   const segments = command.split(/&&|\|\||[;|]/).map((segment) => segment.trim()).filter(Boolean);
@@ -199,26 +236,75 @@ export function buildSignalBlocks(events: CarafeEvent[], pieces: EventPieces[]):
   return out;
 }
 
+type ToolLineRef = { kind: "tool_use" | "tool_result"; id: string | null };
+
+function toolLineRefs(event: CarafeEvent, lines: string[]): Array<ToolLineRef | null> {
+  const refs: Array<ToolLineRef | null> = Array.from({ length: lines.length }, () => null);
+  if (event.tool === "claude-code") {
+    const content = (event.raw as any)?.message?.content;
+    if (!Array.isArray(content)) return refs;
+    const calls = content.filter((item: any) => item?.type === "tool_use");
+    const results = content.filter((item: any) => item?.type === "tool_result");
+    let callIndex = 0;
+    let resultIndex = 0;
+    for (let index = 0; index < lines.length; index++) {
+      const line = lines[index]!;
+      if (line.startsWith("→ **")) {
+        const item = calls[callIndex++];
+        refs[index] = { kind: "tool_use", id: typeof item?.id === "string" ? item.id : null };
+      } else if (line.trimStart().startsWith("⤷")) {
+        const item = results[resultIndex++];
+        refs[index] = { kind: "tool_result", id: typeof item?.tool_use_id === "string" ? item.tool_use_id : null };
+      }
+    }
+    return refs;
+  }
+  if (event.kind === "tool_use") {
+    const payload = (event.raw as any)?.payload ?? {};
+    const index = lines.findIndex((line) => line.startsWith("→ **"));
+    if (index >= 0) refs[index] = { kind: "tool_use", id: typeof payload.call_id === "string" ? payload.call_id : typeof payload.id === "string" ? payload.id : null };
+  } else if (event.kind === "tool_result") {
+    const payload = (event.raw as any)?.payload ?? {};
+    const index = lines.findIndex((line) => line.trimStart().startsWith("⤷"));
+    if (index >= 0) refs[index] = { kind: "tool_result", id: typeof payload.call_id === "string" ? payload.call_id : typeof payload.tool_use_id === "string" ? payload.tool_use_id : null };
+  }
+  return refs;
+}
+
 /** Tool/result pairs in trace order. Tool calls without a rendered result are
  * intentionally omitted because their outcome is unknown. */
 export function toolRuns(events: CarafeEvent[], pieces: EventPieces[], blocks = buildSignalBlocks(events, pieces)): ToolRun[] {
   const eventBySeq = new Map(events.map((event) => [event.seq, event]));
-  const pending: Array<{ seq: number; line: string; name: string | null; command: string | null; files: string[]; blockIndex: number; tool: string }> = [];
-  const runs: ToolRun[] = [];
+  type Pending = { order: number; seq: number; line: string; name: string | null; command: string | null; files: string[]; blockIndex: number; tool: string; id: string | null };
+  const pendingById = new Map<string, Pending>();
+  const pendingWithoutId: Pending[] = [];
+  const runs: Array<{ order: number; run: ToolRun }> = [];
+  let callOrder = 0;
   let blockIndex = 0;
   for (const piece of pieces) {
     while (blockIndex + 1 < blocks.length && piece.seq >= blocks[blockIndex + 1]!.startSeq) blockIndex++;
-    for (const line of piece.lines) {
+    const event = eventBySeq.get(piece.seq)!;
+    const lineRefs = toolLineRefs(event, piece.lines);
+    for (let lineIndex = 0; lineIndex < piece.lines.length; lineIndex++) {
+      const line = piece.lines[lineIndex]!;
+      const ref = lineRefs[lineIndex];
       if (line.startsWith("→ **")) {
         const command = commandOf(line);
-        const event = eventBySeq.get(piece.seq)!;
-        pending.push({ seq: piece.seq, line, name: toolNameOf(line), command, files: filesOf(event).slice(), blockIndex, tool: event.tool });
-      } else if (line.trimStart().startsWith("⤷") && pending.length) {
-        const tool = pending.shift()!;
+        const tool: Pending = { order: callOrder++, seq: piece.seq, line, name: toolNameOf(line), command, files: filesOf(event).slice(), blockIndex, tool: event.tool, id: ref?.kind === "tool_use" ? ref.id : null };
+        if (tool.id) pendingById.set(tool.id, tool); else pendingWithoutId.push(tool);
+      } else if (line.trimStart().startsWith("⤷")) {
+        let tool: Pending | undefined;
+        if (ref?.kind === "tool_result" && ref.id) {
+          tool = pendingById.get(ref.id);
+          if (tool) pendingById.delete(ref.id);
+        } else if (!ref?.id) {
+          tool = pendingWithoutId.shift();
+        }
+        if (!tool) continue;
         const readish = isReadish(tool.command, tool.name);
         const harnessError = isHarnessError(line);
         const failed = !readish && !harnessError && isFailResult(line);
-        runs.push({
+        runs.push({ order: tool.order, run: {
           toolSeq: tool.seq,
           resultSeq: piece.seq,
           toolLine: tool.line,
@@ -231,11 +317,11 @@ export function toolRuns(events: CarafeEvent[], pieces: EventPieces[], blocks = 
           readish,
           failed,
           succeeded: !readish && !harnessError && (tool.tool === "claude-code" ? !failed : isSuccessResult(line)),
-        });
+        }});
       }
     }
   }
-  return runs;
+  return runs.sort((a, b) => a.order - b.order).map((entry) => entry.run);
 }
 
 function blockIndexFor(seq: number, blocks: SignalBlock[]): number {

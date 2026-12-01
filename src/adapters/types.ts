@@ -1,10 +1,17 @@
 /** Adapter contract — one per tool. Community-contributable at Phase 1 ship. */
 export interface SourceFile {
   tool: string;
-  sessionId: string;   // primary key = filename stem (unique per file)
+  sessionId: string;   // filename stem (unique per file; grouping may happen at import time)
   path: string;
   size: number;
   mtimeMs: number;
+  /** Codex rollout is a zstd frame. Kept optional for non-Codex adapters and fixtures. */
+  compressed?: boolean;
+  birthtimeMs?: number;
+  /** Marker-only source discovered beside a deleted Claude transcript. */
+  markerOnly?: boolean;
+  releasedAt?: string;
+  releasedReason?: string;
 }
 
 export interface ParsedSession {
@@ -38,6 +45,14 @@ export interface ParsedSession {
   /** REAL token usage per model, read from the trace's own usage records */
   usageByModel: Record<string, { in: number; cacheR: number; cacheW5m: number; cacheW1h: number; out: number; calls: number }>;
   parseErrors: number;
+  /** Codex pagination metadata, when the rollout carries it. */
+  codexThreadId?: string;
+  codexHistoryMode?: string;
+  codexHistoryBase?: {
+    threadId: string;
+    endOrdinalExclusive?: number;
+    endByteOffset?: number;
+  };
 }
 
 export interface ParsedRawEvent {
@@ -53,7 +68,7 @@ export interface ParsedRawEvent {
  * titles by its real task, not its guardrails. Never strips the LAST remaining
  * paragraph — a short single-paragraph message stays whole.
  */
-const BOILERPLATE = /^(IMPORTANT|NOTE|CONTEXT|SAFETY|WARNING|REMINDER|CAVEAT)\b|^Do NOT\b/i;
+const BOILERPLATE = /^(IMPORTANT|RULES?|NOTE|CONTEXT|SAFETY|WARNING|REMINDER|CAVEAT)\b|^Do\s+NOT\b|^Do\s+not\b/i;
 export const CODEX_REVIEW_PREFIX = "The following is the Codex agent history";
 const LEADING_TAG = /^<([A-Za-z_][\w:.-]*)>/;
 
@@ -140,6 +155,13 @@ export function isInjectedBlock(text: string): boolean {
 export function deriveTitle(raw: string, max = 120): string {
   const text = stripInjectedBlocks(raw.replace(/\r/g, ""));
   if (!text) return "";
+  // A brief can follow a multi-line safety preamble without a blank line. Its
+  // heading is the owner's durable subject, not the harness instructions.
+  const brief = text.match(/^\s*#{1,6}\s+Brief\s*[:—-]?\s*(.*?)\s*$/im)?.[0];
+  if (brief) {
+    const heading = brief.replace(/^\s*#{1,6}\s+/, "").replace(/\s+/g, " ").trim();
+    return heading.slice(0, max);
+  }
   const paras = text.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
   let i = 0;
   while (i < paras.length - 1 && BOILERPLATE.test(paras[i]!)) i++;

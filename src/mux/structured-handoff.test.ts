@@ -64,6 +64,36 @@ describe("structured handoff", () => {
     expect(parsed.events[1]!.files).toEqual(["/repo/a.rs"]);
   });
 
+  test("parses the new Codex message, custom call, and part-shaped output records", () => {
+    const path = join(tempDir(), "rollout-new.jsonl");
+    const item = (role: string, text: string) =>
+      JSON.stringify({ type: "response_item", payload: { type: "message", role, content: [{ type: role === "assistant" ? "output_text" : "input_text", text }] } });
+    writeFileSync(path, [
+      JSON.stringify({ type: "session_meta", payload: { cwd: "/repo", cli_version: "0.152.1" } }),
+      item("developer", "<permissions instructions>\nSandboxing is on."),
+      item("user", "Fix it"),
+      JSON.stringify({ type: "response_item", payload: { type: "custom_tool_call", name: "exec", call_id: "c1", input: "await tools.exec_command({cmd: \"bun test\"});" } }),
+      JSON.stringify({ type: "response_item", payload: { type: "custom_tool_call_output", call_id: "c1", output: [{ type: "input_text", text: "Output:" }, { type: "input_text", text: "1 failing" }] } }),
+      item("assistant", "Fixed."),
+    ].join("\n"));
+    const parsed = parseCodex(path);
+    expect(parsed.events.map((event) => event.kind)).toEqual(["system", "user", "tool_use", "tool_result", "assistant"]);
+    expect(parsed.events[1]!.lines).toEqual(["**user:** Fix it"]);
+    expect(parsed.events[3]!.lines).toEqual(["  ⤷ Output:\n1 failing"]);
+  });
+
+  test("deduplicates old-shape event_msg and response_item copies", () => {
+    const path = join(tempDir(), "rollout-old.jsonl");
+    writeFileSync(path, [
+      JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Fix it" } }),
+      JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Fix it" }] } }),
+      JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "Fixed." } }),
+      JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Fixed." }] } }),
+    ].join("\n"));
+    const parsed = parseCodex(path);
+    expect(parsed.events.map((event) => event.lines[0])).toEqual(["**user:** Fix it", "**assistant:** Fixed."]);
+  });
+
   test("discovery selects matching working directory", () => {
     const dir = tempDir();
     const right = join(dir, "right.jsonl");

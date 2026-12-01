@@ -32,6 +32,7 @@ export interface WatchReport {
   lastTickAt: string;
   ageMs: number | null;
   indexBacklog: number;
+  searchBacklog: number | null;
   indexed: number;
   indexFailed: number;
   filesImported: number;
@@ -56,6 +57,10 @@ export interface ServiceStatus {
   thisProgram: string[];
   /** the live watcher is still starting up: "starting up — catching up (…)"; null otherwise */
   startup: string | null;
+  /** wall-clock process start, obtained from the service pid when available */
+  processStartedAt: string | null;
+  /** most recent heartbeat write, including a stale heartbeat from a prior process */
+  heartbeatAt: string | null;
 }
 
 export const SERVICE_LABEL = "com.carafe.watch";
@@ -136,7 +141,11 @@ ${args}
   <key>KeepAlive</key>
   <true/>
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>Standard</string>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>Nice</key>
+  <integer>5</integer>
   <key>StandardOutPath</key>
   <string>${xml(paths.logPath)}</string>
   <key>StandardErrorPath</key>
@@ -195,12 +204,13 @@ function bootoutAndWait(paths: ServicePaths, runner: ServiceRunner, waitMs = 5_0
   }
 }
 
-function serviceLoaded(paths: ServicePaths, runner: ServiceRunner): { loaded: boolean; running: boolean; out: string } {
+function serviceLoaded(paths: ServicePaths, runner: ServiceRunner): { loaded: boolean; running: boolean; out: string; pid: number | null } {
   const result = paths.platform === "darwin"
     ? runner(["launchctl", "print", `gui/${uid()}/${paths.label}`])
     : runner(["systemctl", "--user", "is-active", SYSTEMD_UNIT]);
   const running = result.code === 0 && (result.out.trim() === "" || /\b(active|running)\b/i.test(result.out));
-  return { loaded: result.code === 0, running, out: result.out };
+  const pidMatch = /\bpid\s*=\s*(\d+)/i.exec(result.out);
+  return { loaded: result.code === 0, running, out: result.out, pid: pidMatch ? Number(pidMatch[1]) : null };
 }
 
 /*
@@ -390,13 +400,24 @@ function lockHolder(root: string): { pid: number | null; alive: boolean } {
   }
 }
 
+function processStartTime(pid: number | null, runner: ServiceRunner): string | null {
+  if (pid === null) return null;
+  const result = runner(["ps", "-p", String(pid), "-o", "lstart="]);
+  if (result.code !== 0) return null;
+  const raw = result.out.trim();
+  if (!raw) return null;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+}
+
 export function statusService(opts: ServiceOptions = {}): ServiceStatus {
   const paths = servicePaths(opts);
   const loaded = serviceLoaded(paths, runnerOf(opts));
+  const runner = runnerOf(opts);
   const holder = lockHolder(carafeHome(opts));
   const reported = readWatchStatus(carafeHome(opts));
   const watch: WatchReport | null = reported ? {
-    lastTickAt: reported.lastTickAt, ageMs: watchStatusAgeMs(reported), indexBacklog: reported.indexBacklog, indexed: reported.indexed,
+    lastTickAt: reported.lastTickAt, ageMs: watchStatusAgeMs(reported), indexBacklog: reported.indexBacklog, searchBacklog: reported.searchBacklog, indexed: reported.indexed,
     indexFailed: reported.indexFailed, filesImported: reported.filesImported, lastIndexedTitle: reported.lastIndexed?.title ?? reported.lastIndexed?.id ?? null,
     busy: reported.busy ? {
       title: reported.busy.title ?? reported.busy.id, eventCount: reported.busy.eventCount,
@@ -404,13 +425,17 @@ export function statusService(opts: ServiceOptions = {}): ServiceStatus {
     } : null,
     lastError: reported.lastError,
   } : null;
+  const allHeartbeat = readHeartbeat(carafeHome(opts));
   // Only the live lock holder's own heartbeat speaks for the watcher now.
-  const hb = holder.alive ? readHeartbeat(carafeHome(opts)) : null;
+  const hb = holder.alive ? allHeartbeat : null;
   const phase = hb && hb.pid === holder.pid ? startupPhase(hb) : null;
+  const processPid = holder.alive ? holder.pid : loaded.pid;
   return {
     path: paths.serviceFile, present: existsSync(paths.serviceFile), loaded: loaded.loaded, running: loaded.running,
     holderPid: holder.pid, holderAlive: holder.alive, watch, program: serviceProgram(opts), thisProgram: programArgv(opts),
     startup: phase ? describeStartup(phase) : null,
+    processStartedAt: processStartTime(processPid, runner),
+    heartbeatAt: allHeartbeat?.at ?? null,
   };
 }
 
@@ -434,14 +459,17 @@ export function formatServiceStatus(status: ServiceStatus): string {
     `service running: ${status.running ? "yes" : "no"}`,
     `watch lock: ${holder}`,
     `service binary: ${formatServiceBinary(status)}`,
+    `process started: ${status.processStartedAt ?? "unknown"}`,
+    `heartbeat: ${status.heartbeatAt ?? "unknown"}`,
   ];
   const watch = status.watch;
   if (!watch) {
-    lines.push("last tick: unknown", "index backlog: unknown (no watcher status file; a watcher started before this version reports nothing until restarted with `carafe service enable`)");
+    lines.push("last tick: unknown", "index backlog: unknown (no watcher status file; a watcher started before this version reports nothing until restarted with `carafe service enable`)", "search backlog: computing…");
   } else {
     lines.push(
       `last tick: ${watch.ageMs == null ? "unknown" : `${Math.round(watch.ageMs / 1000)}s ago`}`,
       `index backlog: ${watch.indexBacklog > 0 ? `${watch.indexBacklog} session${watch.indexBacklog === 1 ? "" : "s"}` : "none"}`,
+      `search backlog: ${watch.searchBacklog === null ? "computing…" : watch.searchBacklog > 0 ? `${watch.searchBacklog} session${watch.searchBacklog === 1 ? "" : "s"}` : "none"}`,
       `indexed this run: ${watch.indexed}${watch.indexFailed ? ` (${watch.indexFailed} failed)` : ""}${watch.lastIndexedTitle ? ` · last: ${watch.lastIndexedTitle.slice(0, 64)}` : ""}`,
     );
     if (watch.busy) lines.push(`indexing now: ${watch.busy.title.slice(0, 64)} (${watch.busy.eventCount} events, ${watch.busy.seconds}s so far)`);
@@ -474,6 +502,30 @@ export function restartService(opts: ServiceOptions = {}): { ok: boolean; messag
     if (result.code === 0) return { ok: true, message: "watcher restarted" };
     if (!existsSync(paths.serviceFile)) return notInstalled;
     return { ok: false, message: `watcher restart failed: ${result.out.trim() || `exit ${result.code}`}` };
+  }
+  // launchd keeps the loaded job definition; kickstart alone would continue
+  // using an old ProcessType. Refresh only the existing owner's generated
+  // plist, preserving its binary and interval, then boot it back in.
+  const owner = serviceProgram(opts);
+  if (owner.argv && existsSync(paths.serviceFile)) {
+    let current = "";
+    try { current = readFileSync(paths.serviceFile, "utf8"); } catch { /* normal restart path below */ }
+    const args = plistProgramArguments(current);
+    const intervalIndex = args?.indexOf("--interval") ?? -1;
+    const parsedInterval = intervalIndex >= 0 ? Number(args?.[intervalIndex + 1]) : NaN;
+    const interval = Number.isFinite(parsedInterval) && parsedInterval > 0 ? parsedInterval : opts.intervalSeconds ?? 10;
+    const desired = plist(paths, interval, owner.argv);
+    if (current && current !== desired) {
+      writeFileSync(paths.serviceFile, desired, { mode: 0o644 });
+      bootoutAndWait(paths, runner);
+      let loaded = runner(["launchctl", "bootstrap", `gui/${uid()}`, paths.serviceFile]);
+      for (let attempt = 0; attempt < 3 && loaded.code !== 0; attempt++) {
+        Bun.sleepSync(200);
+        loaded = runner(["launchctl", "bootstrap", `gui/${uid()}`, paths.serviceFile]);
+      }
+      if (loaded.code !== 0) return { ok: false, message: `watcher restart failed after refreshing the service definition: ${loaded.out.trim() || `exit ${loaded.code}`}` };
+      return { ok: true, message: "watcher restarted (service definition refreshed)" };
+    }
   }
   const kicked = runner(["launchctl", "kickstart", "-k", serviceTarget(paths)]);
   if (kicked.code === 0) return { ok: true, message: "watcher restarted" };

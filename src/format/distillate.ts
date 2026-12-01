@@ -72,9 +72,43 @@ export interface SessionDistillate {
   sessionId: string;
   internalSessionId?: string;  // when file stem differs from the id inside events
   sourcePath: string;
+  /** Codex page boundaries in the merged trace, oldest first. */
+  pages?: Array<{
+    startSeq: number;
+    path: string;
+    endByteOffset?: number;
+    droppedTailRecords: number;
+  }>;
+  /** An old page-only record retained for upgrade and pointer recovery. */
+  supersededBy?: string;
+  /** Runtime-only aliases carried by findSession for old page pointers. */
+  legacySeqOffsets?: Record<string, number>;
   title: string | null;        // custom-title > ai-title > first user prompt (truncated)
+  /** Cheap UI/list fallback for legacy or weakly titled sessions; never a UUID. */
+  firstUserLine?: string;
   /** Provenance controls whether later imports/backfills may replace `title`. */
   titleSource?: TitleSource;
+  /** Version of the store-side title repair pass that has run. */
+  titleBackfillV?: number;
+  /** Version of the stored-title repair attempt, including no-op repairs. */
+  titleRepairV?: number;
+  /** The storage id this session opened from, when it began with a Carafe handoff. */
+  handoffSourceId?: string;
+  /** False means the opener's id was retained verbatim because it did not resolve uniquely. */
+  handoffSourceResolved?: boolean;
+  /** Version of the store-only handoff-link backfill pass that has run. */
+  handoffBackfillV?: number;
+  /** Claude desktop transcript lineage. These are pointers, never redirects. */
+  copyOf?: string;
+  /** Why a copy link represents a moved transcript rather than a side question. */
+  copyReason?: "moved";
+  forkOf?: string;
+  forkAtTs?: string;
+  /** Birth time of the source transcript, captured at import when available. */
+  bornAtMs?: number;
+  /** Claude desktop deleted-in-app marker. Captured events remain addressable. */
+  releasedAt?: string;
+  releasedReason?: string;
   cwd: string | null;
   gitBranch: string | null;
   startTs: string | null;

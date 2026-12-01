@@ -10,6 +10,8 @@ import { readFileSync, readdirSync, statSync } from "fs";
 import { basename, join } from "path";
 import { mergeHits, redactText } from "../redact/basic";
 import { agentDisplay, type Agent } from "./model";
+import { codexMessageText, codexRenderedRole, codexResultText, codexTwins } from "../adapters/codex";
+import { decompressCodexZstd } from "../adapters/codex-compression";
 
 export const FULL_BUDGET_CHARS = 200_000;
 const TAIL_BUDGET_CHARS = 100_000;
@@ -117,7 +119,7 @@ function walkJsonl(dir: string, out: string[]): void {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) {
       walkJsonl(path, out);
-    } else if (entry.name.endsWith(".jsonl")) {
+    } else if (entry.name.endsWith(".jsonl") || entry.name.endsWith(".jsonl.zst")) {
       out.push(path);
     }
   }
@@ -126,7 +128,9 @@ function walkJsonl(dir: string, out: string[]): void {
 /** Reads at most the byte size observed at open time, like Rust's `take`. */
 function boundedLines(path: string): { lines: string[]; sourceBytes: number } {
   const boundary = statSync(path).size;
-  const content = readFileSync(path).subarray(0, boundary);
+  const content = path.endsWith(".jsonl.zst")
+    ? decompressCodexZstd(readFileSync(path).subarray(0, boundary), path)
+    : readFileSync(path).subarray(0, boundary);
   return { lines: content.toString("utf8").split("\n"), sourceBytes: boundary };
 }
 
@@ -191,6 +195,14 @@ export function parseCodex(path: string): ParsedNativeSession {
   const { lines: rawLines, sourceBytes } = boundedLines(path);
   let cwd: string | null = null;
   const events: CanonicalEvent[] = [];
+  const records: Array<Record<string, unknown>> = [];
+  for (const line of rawLines) {
+    try {
+      const raw = JSON.parse(line);
+      if (raw && typeof raw === "object") records.push(raw as Record<string, unknown>);
+    } catch { /* the main pass keeps the same malformed-line tolerance */ }
+  }
+  const twins = codexTwins(records);
   for (const line of rawLines) {
     let raw: unknown;
     try {
@@ -223,12 +235,20 @@ export function parseCodex(path: string): ParsedNativeSession {
         lines.push(`**assistant:** ${payload.message.trim()}`);
       }
       kind = "assistant";
-    } else if (envelope === "response_item" && payloadType === "function_call") {
+    } else if (envelope === "response_item" && payloadType === "message") {
+      const role = codexRenderedRole(record, twins);
+      const text = codexMessageText(record).trim();
+      if (role && text) {
+        lines.push(`**${role}:** ${text}`);
+        kind = role;
+      }
+    } else if (envelope === "response_item" && (payloadType === "function_call" || payloadType === "custom_tool_call")) {
       const name = typeof payload.name === "string" ? payload.name : "tool";
-      let parsedArguments: unknown = payload.arguments;
-      if (typeof payload.arguments === "string") {
+      const rawArguments = payload.arguments ?? payload.input;
+      let parsedArguments: unknown = rawArguments;
+      if (typeof rawArguments === "string") {
         try {
-          parsedArguments = JSON.parse(payload.arguments);
+          parsedArguments = JSON.parse(rawArguments);
         } catch {
           // Unparseable argument strings are rendered verbatim.
         }
@@ -236,8 +256,8 @@ export function parseCodex(path: string): ParsedNativeSession {
       collectFiles(parsedArguments, files);
       lines.push(`→ **${name}** ${clip(valueText(parsedArguments), 400)}`);
       kind = "tool_use";
-    } else if (envelope === "response_item" && payloadType === "function_call_output") {
-      lines.push(`  ⤷ ${clip(valueText(payload.output), RESULT_CAP)}`);
+    } else if (envelope === "response_item" && (payloadType === "function_call_output" || payloadType === "custom_tool_call_output")) {
+      lines.push(`  ⤷ ${clip(codexResultText(record), RESULT_CAP)}`);
       kind = "tool_result";
     }
     if (lines.length > 0) {

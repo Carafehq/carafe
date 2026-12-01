@@ -40,7 +40,10 @@ describe("capture service", () => {
     expect(text).toContain("<string>watch</string>");
     expect(text).toContain("<string>--interval</string>");
     expect(text).toContain("<string>10</string>");
-    expect(text).toContain("<string>Background</string>");
+    expect(text).toContain("<string>Standard</string>");
+    expect(text).toContain("<key>LowPriorityIO</key>");
+    expect(text).toContain("<key>Nice</key>");
+    expect(text).toContain("<integer>5</integer>");
     expect(text).toContain(join(root, ".carafe", "state", "watch-service.log"));
     expect(fake.calls).toEqual([
       ["launchctl", "bootout", `gui/${process.getuid?.() ?? 0}/com.carafe.watch`],
@@ -85,6 +88,18 @@ describe("capture service", () => {
     expect(running.holderAlive).toBe(true);
     expect(formatServiceStatus(running)).toContain(`watch lock: pid ${process.pid} alive`);
     expect(enabled.paths.serviceFile).toBe(running.path);
+  });
+
+  test("status reports the launchd process start time when ps can resolve it", () => {
+    const enabled = enableService({ ...opts(fakeRunner([{ code: 1 }, { code: 0 }]).runner), platform: "darwin" });
+    const fake = fakeRunner([
+      { code: 0, out: "state = running\npid = 4242\n" },
+      { code: 0, out: "Wed Oct 14 12:43:01 2026\n" },
+    ]);
+    const status = statusService({ ...opts(fake.runner), platform: "darwin" });
+    expect(status.processStartedAt).toBe("2026-10-14T12:43:01.000Z");
+    expect(formatServiceStatus(status)).toContain("process started: 2026-10-14T12:43:01.000Z");
+    expect(enabled.paths.serviceFile).toBe(status.path);
   });
 
   test("second enable rewrites and reloads without duplicate calls", () => {
@@ -159,6 +174,23 @@ describe("capture service", () => {
       expect(result.message).toContain("not installed");
       expect(result.message).toContain("carafe service enable");
       expect(fake.calls).toEqual([["launchctl", "kickstart", "-k", target]]);
+    });
+
+    test("refreshes an older plist before restarting it", () => {
+      const enabled = enableService({ ...opts(fakeRunner([{ code: 1 }, { code: 0 }]).runner), platform: "darwin" });
+      const old = readFileSync(enabled.paths.serviceFile, "utf8").replace("<string>Standard</string>", "<string>Background</string>");
+      writeFileSync(enabled.paths.serviceFile, old);
+      const fake = fakeRunner([{ code: 0 }, { code: 113 }, { code: 0 }]);
+      const result = restartService({ ...opts(fake.runner), platform: "darwin" });
+      const refreshed = readFileSync(enabled.paths.serviceFile, "utf8");
+      expect(result).toEqual({ ok: true, message: "watcher restarted (service definition refreshed)" });
+      expect(refreshed).toContain("<string>Standard</string>");
+      expect(refreshed).not.toContain("<string>Background</string>");
+      expect(fake.calls).toEqual([
+        ["launchctl", "bootout", `gui/${process.getuid?.() ?? 0}/com.carafe.watch`],
+        ["launchctl", "print", target],
+        ["launchctl", "bootstrap", `gui/${process.getuid?.() ?? 0}`, enabled.paths.serviceFile],
+      ]);
     });
   });
 });

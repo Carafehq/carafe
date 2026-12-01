@@ -280,6 +280,18 @@ function die(message: string): never {
   process.exit(1);
 }
 
+/** Refresh only skill/prompt files that already exist, using the just-installed
+ * binary so its embedded templates are authoritative. A stale or foreign file
+ * must never make an otherwise successful binary update fail. */
+export function refreshInstalledSkills(binary: string): void {
+  try {
+    const result = Bun.spawnSync([binary, "skills", "install", "--only-installed"], { env: { ...process.env }, stdout: "inherit", stderr: "pipe" });
+    if (result.exitCode !== 0) console.error("carafe update: warning: installed skills could not be refreshed");
+  } catch {
+    console.error("carafe update: warning: installed skills could not be refreshed");
+  }
+}
+
 export async function runUpdate(opts: { check?: boolean } = {}): Promise<void> {
   if (BUILD_TARGET === "source") {
     die("running from source — update your checkout instead:\n  git pull && bun run build\nor install a release binary with install.sh");
@@ -350,6 +362,7 @@ export async function runUpdate(opts: { check?: boolean } = {}): Promise<void> {
     }
     renameSync(staged, current);
     console.log(`updated: ${VERSION} → ${release.version}`);
+    refreshInstalledSkills(current);
     // Never rewrite the service definition here (see the ownership rule in
     // service.ts): restart it in place only when it runs the binary just
     // replaced (`current`, same path after the swap); a service owned by

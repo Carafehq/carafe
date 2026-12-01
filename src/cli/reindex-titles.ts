@@ -8,15 +8,23 @@
  */
 import { readCodexThreadNames } from "../adapters/codex-names";
 import { ccIsActivity } from "../adapters/claude-code";
-import { codexIsActivity } from "../adapters/codex";
-import { isInjectedBlock } from "../adapters/types";
+import { ccTextContent } from "../adapters/claude-code";
+import { codexIsActivity, codexUserText } from "../adapters/codex";
+import { isInjectedBlock, TitlePicker } from "../adapters/types";
 import type { SessionDistillate, TitleSource } from "../format/distillate";
 import { applyTitleCandidate, effectiveTitleSource, mayReplaceTitle, writeDistillate } from "../format/distillate";
 import { isBlobMarker, rehydrate, type CarafeEvent } from "../format/events";
-import { recomputeFields, resolveTitleCandidate } from "../format/recompute";
+import { recomputeFields, resolveHandoffSourceId, resolveTitleCandidate } from "../format/recompute";
 import { readSession, readSessionEnvelopes } from "../format/sessions";
 import { CarafeStore } from "../format/store";
 import { listSessions } from "../query/sessions";
+
+/** Bumped when the set of stored-title repairs changes. Existing stores with
+ * a completed older pass are deliberately eligible once for this pass. */
+export const TITLE_BACKFILL_VERSION = 2;
+/** Store-only handoff-link migration. Kept separate so title migrations do not
+ * need another version bump when relation metadata changes. */
+export const HANDOFF_BACKFILL_VERSION = 1;
 
 export interface TitleBackfillChange {
   tool: string;
@@ -45,7 +53,15 @@ export interface TitleBackfillResult {
 export function skipKey(tool: string, sessionId: string): string { return `${tool}/${sessionId}`; }
 
 export function needsTitleBackfill(d: SessionDistillate): boolean {
-  return d.lastActivityTs === undefined || d.titleSource === undefined;
+  const markerOld = d.titleBackfillV !== TITLE_BACKFILL_VERSION;
+  return markerOld
+    || d.handoffBackfillV !== HANDOFF_BACKFILL_VERSION
+    || d.lastActivityTs === undefined || d.titleSource === undefined
+    || (needsStoredTitleRepair(d.title) && d.titleRepairV !== TITLE_BACKFILL_VERSION);
+}
+
+function needsStoredTitleRepair(title: string | null | undefined): boolean {
+  return !title?.trim() || /^(?:IMPORTANT:|Rules?\b|Do\s+NOT\b|Read\s+CODEX-BRIEF\b)/i.test(title.trim());
 }
 
 /** Compatibility helper for callers/tests: provenance, not text shape, decides. */
@@ -76,6 +92,21 @@ function storedCcActivity(raw: any): boolean | null {
     if (isBlobMarker(part?.text)) ambiguous = true;
   }
   return ambiguous ? null : false;
+}
+
+/** Recover the opener from envelopes without hydrating unrelated blob bodies.
+ * Handoff openers are ordinary user text in both adapters; keeping this scan
+ * envelope-only preserves the fast migration path for records containing an
+ * unrelated missing blob. */
+function handoffSourceFromEnvelopes(tool: string, events: readonly CarafeEvent[]): string | null {
+  const picker = new TitlePicker();
+  for (const event of events) {
+    const raw = event.raw as any;
+    const text = tool === "codex" ? codexUserText(raw) : raw?.type === "user" ? ccTextContent(raw) : null;
+    if (text !== null) picker.offer(text);
+    if (picker.handoffSourceId !== null) return picker.handoffSourceId;
+  }
+  return null;
 }
 
 /** Last conversational activity from stored envelopes. Large tool results are
@@ -120,13 +151,26 @@ export function backfillTitles(
     // title cannot be displaced by a weaker derived candidate. Scan the sealed
     // envelopes backwards and hydrate at most one ambiguous text blob. Older
     // records, replaceable titles, and incomplete metadata keep the full read.
-    if (FAST_TITLE_SOURCES.has(effectiveSource) && d.internal !== undefined && d.hasUserText !== undefined) {
+    if (!needsStoredTitleRepair(d.title) && FAST_TITLE_SOURCES.has(effectiveSource) && d.internal !== undefined && d.hasUserText !== undefined) {
       try {
+        const envelopes = readSessionEnvelopes(store, d.tool, d.sessionId);
+        const rawSourceId = handoffSourceFromEnvelopes(d.tool, envelopes);
+        const resolved = resolveHandoffSourceId(store, rawSourceId);
         const next: SessionDistillate = {
           ...d,
+          titleBackfillV: TITLE_BACKFILL_VERSION,
+          titleRepairV: TITLE_BACKFILL_VERSION,
+          handoffBackfillV: HANDOFF_BACKFILL_VERSION,
           titleSource: effectiveSource,
-          lastActivityTs: lastActivityFromEnvelopes(store, d.tool, readSessionEnvelopes(store, d.tool, d.sessionId)),
+          lastActivityTs: lastActivityFromEnvelopes(store, d.tool, envelopes),
         };
+        if (resolved) {
+          next.handoffSourceId = resolved.id;
+          next.handoffSourceResolved = resolved.resolved;
+        } else {
+          delete next.handoffSourceId;
+          delete next.handoffSourceResolved;
+        }
         if (effectiveSource === "codex-index") {
           const indexed = codexNames.get(d.sessionId);
           if (indexed) applyTitleCandidate(next, indexed.name, "codex-index");
@@ -155,16 +199,31 @@ export function backfillTitles(
     catch { result.failed++; result.unreadable.push(skipKey(d.tool, d.sessionId)); continue; }
     const next: SessionDistillate = {
       ...d,
+      titleBackfillV: TITLE_BACKFILL_VERSION,
+      titleRepairV: TITLE_BACKFILL_VERSION,
+      handoffBackfillV: HANDOFF_BACKFILL_VERSION,
       internal: fields.internal,
       hasUserText: fields.hasUserText,
       lastActivityTs: fields.lastActivityTs,
     };
+    const resolved = resolveHandoffSourceId(store, fields.handoffSourceId);
+    if (resolved) {
+      next.handoffSourceId = resolved.id;
+      next.handoffSourceResolved = resolved.resolved;
+    } else {
+      delete next.handoffSourceId;
+      delete next.handoffSourceResolved;
+    }
     // Mark every legacy record migrated, then layer candidates weakest to
     // strongest. This also catches null-title records whose recency was already
     // backfilled but whose rollout contains a set_thread_title call.
+    if (needsStoredTitleRepair(next.title)) {
+      next.title = null;
+      next.titleSource = undefined;
+    }
     next.titleSource = effectiveTitleSource(next.tool, next.title, next.titleSource);
     if (next.titleSource === "weak" && next.title && isInjectedBlock(next.title)) next.title = null;
-    const derived = resolveTitleCandidate(store, fields.title, fields.handoffSourceId, fields.weakTitleText, fields.firstPostHandoffText);
+    const derived = resolveTitleCandidate(store, fields.title, resolved?.id ?? null, fields.weakTitleText, fields.firstPostHandoffText);
     applyTitleCandidate(next, derived.title, derived.source);
     if (fields.codexToolTitle) applyTitleCandidate(next, fields.codexToolTitle, "codex-tool");
     if (fields.ccTitle) applyTitleCandidate(next, fields.ccTitle, "cc-title");

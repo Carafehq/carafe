@@ -11,7 +11,10 @@ import {
   backfillSessionIndexes, indexCatalogPath, planSessionIndexBackfill, readIndexCatalog, rebuildIndexCatalog,
   refreshSessionIndexes, sessionIndexFreshness, sessionIndexPath,
 } from "../search/session-index";
+import { SEARCH_MAX_SESSIONS_PER_TICK } from "../search/index";
 import { runImport } from "./import";
+import { WatchCycle } from "./watch";
+import { newHeartbeat } from "./watch-heartbeat";
 
 let root = "";
 let oldHome: string | undefined;
@@ -47,6 +50,26 @@ afterEach(() => {
 });
 
 describe("index on capture", () => {
+  test("the watcher drains the global search backlog in bounded newest-first slices", async () => {
+    const store = new CarafeStore(root);
+    for (let i = 0; i < 61; i++) {
+      const ts = `2026-10-${String(26 - Math.floor(i / 24)).padStart(2, "0")}T${String(23 - (i % 24)).padStart(2, "0")}:00:00Z`;
+      writeDistillate(store, { tool: "codex", sessionId: `search-${String(i).padStart(3, "0")}`, sourcePath: "fixture", title: `search ${i}`, cwd: "/tmp/search", gitBranch: null, startTs: ts, endTs: ts, eventCount: 1, toolUseCount: 0, sidechain: false, rawBytes: 1, version: 1 });
+    }
+    const emptyImport = async () => ({ filesImported: 0, filesSkipped: 0, sourcesRead: 0, rawBytesRead: 0, newSessions: [], changedSessions: [], deferredSnapshots: [], checkpointsTaken: 0, boardBatches: [] });
+    const cycle = new WatchCycle({ intervalMs: 1000, hb: newHeartbeat(), beat: () => {}, progress: () => {}, now: () => 1_000, runImport: emptyImport as any });
+    expect(cycle.status.searchBacklog).toBeNull();
+    const started = performance.now();
+    await cycle.tick();
+    const firstTickMs = performance.now() - started;
+    expect(cycle.status.searchBacklog).toBe(36);
+    await cycle.tick();
+    expect(cycle.status.searchBacklog).toBe(11);
+    await cycle.tick();
+    expect(cycle.status.searchBacklog).toBe(0);
+    console.log(`watcher global-search slices: first 25 sessions in ${firstTickMs.toFixed(1)}ms; max slice ${SEARCH_MAX_SESSIONS_PER_TICK}`);
+  });
+
   test("an import tick builds a changed session and the next changed tick rebuilds it", async () => {
     const bench = buildCorpus("gate").find((session) => session.name === "S-11-claude-code")!;
     const source = writeCc(bench.distillate.sessionId, bench.distillate.cwd!, bench.jsonl);
@@ -141,5 +164,21 @@ describe("index on capture", () => {
     expect(sessionsForCwd(store, "/tmp/backfill-project/src").map((source) => source.session.sessionId)).toEqual(viaCatalog);
     expect(rebuildIndexCatalog(store).map((entry) => entry.sessionId)).toEqual(["backfill-c", "backfill-b"]);
     expect(existsSync(indexCatalogPath(store))).toBe(true);
+  });
+
+  test("the startup index plan skips a session still cooling after a failed build", async () => {
+    const bench = buildCorpus("gate").find((session) => session.name === "S-11-claude-code")!;
+    writeCc(bench.distillate.sessionId, bench.distillate.cwd!, bench.jsonl);
+    const errors: string[] = [];
+    const cycle = new WatchCycle({
+      intervalMs: 60_000, hb: newHeartbeat(), beat: () => {}, progress: () => {}, error: (message) => errors.push(message),
+    });
+    await cycle.firstImport();
+    (cycle as any).indexFailedAt.set(`claude-code\0${bench.distillate.sessionId}`, Date.now());
+    await cycle.tick(); // catalog step; the failed session is cooling and is not built
+    await cycle.tick(); // plan step; it must not re-queue or count the cooling candidate
+    expect(cycle.catchingUp()).toBeNull();
+    expect(existsSync(sessionIndexPath(new CarafeStore(root), bench.distillate))).toBe(false);
+    expect(errors).toEqual([]);
   });
 });

@@ -1,6 +1,7 @@
 import { int, mulberry32 } from "./prng";
 import type { Beat, BeatId, SessionPlan } from "./plan";
 import type { RenderIds, RenderedTrace } from "./render-cc";
+import { codexMessageRecord } from "../adapters/codex";
 
 function iso(ms: number): string { return new Date(ms).toISOString(); }
 function uuid(seed: number, n: number): string {
@@ -38,12 +39,16 @@ export function renderCodex(plan: SessionPlan, ids: RenderIds): RenderedTrace {
     const start = lines.length;
     if (beat.kind === "user") {
       if (beat.systemInjected) {
-        put("response_item", { type: "message", role: "developer", content: [{ type: "input_text", text: beat.text }] });
+        // Newer rollouts carry injected context in the same response-item
+        // stream as owner text; keep developer context too, as real sessions do.
+        if (plan.codexUserShape === "new") put("response_item", codexMessageRecord("user", beat.text));
+        put("response_item", codexMessageRecord("developer", beat.text));
       } else {
         turnCount++;
         previousTurn = uuid(plan.seed, beatId);
         put("turn_context", { turn_id: previousTurn, cwd: currentCwd, model: "gpt-5.5", effort: "medium", summary: "none" });
-        put("event_msg", { type: "user_message", message: beat.text, images: [], local_images: [], text_elements: [] });
+        if (plan.codexUserShape === "new") put("response_item", codexMessageRecord("user", beat.text));
+        else put("event_msg", { type: "user_message", message: beat.text, images: [], local_images: [], text_elements: [] });
       }
     } else if (beat.kind === "assistant") {
       put("event_msg", { type: "agent_message", message: beat.text });

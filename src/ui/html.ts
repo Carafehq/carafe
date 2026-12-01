@@ -155,7 +155,7 @@ details.col>div{white-space:pre-wrap;word-break:break-word;color:var(--tx2);font
   <button class="chip" data-tool="codex">CX</button>
 </header>
 <main>
-  <div id="list"></div>
+  <div id="list"><div class="empty">loading…</div></div>
   <div id="detail"><div class="empty">Search or pick a session. Then hand it off to an agent or a teammate.</div></div>
 </main>
 <div class="panel" id="receivePanel"></div>
@@ -240,6 +240,7 @@ function switchView(v){
 
 async function load(){
   const q=document.getElementById("q").value.trim();
+  document.getElementById("list").innerHTML='<div class="empty">loading…</div>';
   const r=await fetch("/api/sessions?limit=40&q="+encodeURIComponent(q)+(tool?"&tool="+tool:"")).then(r=>r.json());
   const list=document.getElementById("list");list.innerHTML="";
   if(!r.results.length){list.appendChild(el('<div class="empty">no matches</div>'));return;}
@@ -273,7 +274,16 @@ async function openSession(id,row,view){
   const m=r.meta,a=r.analytics,n=r.notes;const[tg,col]=TAG[m.tool]||[m.tool,"var(--tx3)"];
   const TNAME={"claude-code":"Claude Code",codex:"Codex"};
   const subCount=(a.agentSpawns||0)+(r.subsessions?r.subsessions.length:0);
-  let h='<div class="meta"><span class="dot" style="background:'+col+'"></span> '+(TNAME[m.tool]||tg)+' · '+esc(m.cwd||"?")+' · '+esc(m.branch||"?")+'</div>';
+  let h='<div class="meta"><span class="dot" style="background:'+col+'"></span> '+(TNAME[m.tool]||tg)+(m.cwd?' · '+esc(m.cwd):'')+(m.branch?' · '+esc(m.branch):'')+'</div>';
+  if(m.handoffSourceId){
+    if(m.handoffSource)h+='<div class="meta" style="margin-top:3px">Continues: <a href="#" class="rel-link" data-id="'+esc(m.handoffSource.id)+'" style="color:var(--info);text-decoration:none">'+esc(m.handoffSource.title)+'</a></div>';
+    else h+='<div class="meta" style="margin-top:3px">Continues: '+esc(m.handoffSourceId)+' <span style="color:var(--tx3)">(unresolved)</span></div>';
+  }
+  if(m.continuedBySessions&&m.continuedBySessions.length)h+='<div class="meta" style="margin-top:3px">Continued by: '+m.continuedBySessions.map(c=>'<a href="#" class="rel-link" data-id="'+esc(c.id)+'" style="color:var(--info);text-decoration:none">'+esc(c.title)+'</a>').join(', ')+'</div>';
+  if(m.copyOf){const c=m.copyOfSession;h+='<div class="meta" style="margin-top:3px">'+(m.copyReason==='moved'?'Moved to: ':'Copy of: ')+(c?'<a href="#" class="rel-link" data-id="'+esc(c.id)+'" style="color:var(--info);text-decoration:none">'+esc(c.title)+'</a>':esc(m.copyOf))+'</div>';}
+  if(m.forkOf){const c=m.forkSource;h+='<div class="meta" style="margin-top:3px">Forked from: '+(c?'<a href="#" class="rel-link" data-id="'+esc(c.id)+'" style="color:var(--info);text-decoration:none">'+esc(c.title)+'</a>':esc(m.forkOf))+(m.forkAtTs?' · own work starts '+esc(m.forkAtTs):'')+'</div>';}
+  if(m.forks&&m.forks.length)h+='<div class="meta" style="margin-top:3px">Forks: '+m.forks.map(c=>'<a href="#" class="rel-link" data-id="'+esc(c.id)+'" style="color:var(--info);text-decoration:none">'+esc(c.title)+'</a>').join(', ')+'</div>';
+  if(m.releasedAt)h+='<div class="meta" style="margin-top:3px">Deleted in app'+(m.releasedReason?' · '+esc(m.releasedReason):'')+'</div>';
   if(r.parent)h+='<div class="meta" style="margin-top:3px">↳ sub-session of <a href="#" id="plink" style="color:var(--info);text-decoration:none">'+esc(r.parent.title||r.parent.id)+'</a></div>';
   if(r.checkpoints&&r.checkpoints.count)h+='<div class="meta" style="margin-top:3px">'+r.checkpoints.count+' checkpoints · latest seq '+r.checkpoints.latestSeq+'</div>';
   h+='<div style="display:flex;align-items:flex-start;gap:12px;margin-top:2px"><h2 style="flex:1;min-width:0">'+esc(m.title||m.id)+'</h2>'
@@ -430,6 +440,7 @@ async function openSession(id,row,view){
   if(oi)oi.onclick=()=>copyCmd(m.tool,m.cwd,r.resumeId||m.id);
   const pl=document.getElementById("plink");
   if(pl&&r.parent)pl.onclick=(e)=>{e.preventDefault();openSession(r.parent.id,null)};
+  d.querySelectorAll(".rel-link").forEach(link=>{link.onclick=(e)=>{e.preventDefault();openSession(link.getAttribute("data-id"),null)}});
   // sub-sessions expand INLINE as minimizable boxes in this same window
   document.querySelectorAll(".subrow").forEach(sr=>{sr.onclick=()=>toggleSubBox(sr)});
   if(r.view!=="full"){
@@ -523,7 +534,7 @@ async function doHandoff(id){
   if(r.error){out.innerHTML='<div class="note">error: '+esc(r.error)+'</div>';return;}
   // The whole sentence the owner pastes to the other agent — one button, one clipboard payload.
   const instruction='Read '+r.file+' and continue the work';
-  out.innerHTML='<div class="note"><button class="act" id="hcopy" style="float:right;margin-top:-4px">⧉ Copy</button>handoff ready → <b style="color:var(--tx)">any agent</b> · '+esc(r.tokenLabel||('~'+Number(r.tokens||0).toLocaleString()+' tokens'))+'<br>Paste into any agent: <code>'+esc(instruction)+'</code></div>';
+  out.innerHTML='<div class="note">'+(r.predecessorLine?'<div style="margin-bottom:8px">'+esc(r.predecessorLine)+'</div>':'')+'<button class="act" id="hcopy" style="float:right;margin-top:-4px">⧉ Copy</button>handoff ready → <b style="color:var(--tx)">any agent</b> · '+esc(r.tokenLabel||('~'+Number(r.tokens||0).toLocaleString()+' tokens'))+'<br>Paste into any agent: <code>'+esc(instruction)+'</code></div>';
   out.querySelector("#hcopy").onclick=()=>copyText(instruction,"instruction copied — paste into any agent");
   // The click on "send handoff" is the user gesture, so this one is allowed;
   // if the browser refuses, the button above is still the way.
@@ -593,7 +604,7 @@ async function loadLedger(id){
   if(r.error){root.innerHTML='<div class="ledger-head">✦ decision timeline</div><div class="note">error: '+esc(r.error)+'</div>';return;}
   if(r.nodes){renderLedger(root,r);return;}
   const p=r.preview||{approxTokens:0,estUsd:0};
-  root.innerHTML='<div class="ledger-head">✦ decision timeline</div><button class="act" id="distillbtn" style="margin-top:10px">✦ Distill decision timeline (~$'+Number(p.estUsd||0).toFixed(2)+' · '+fmt(Math.round(p.approxTokens||0))+' tokens)</button>';
+  root.innerHTML='<div class="ledger-head">✦ decision timeline</div><button class="act" id="distillbtn" style="margin-top:10px">✦ Distill decision timeline (~$'+Number(p.estUsd||0).toFixed(2)+')</button>';
   root.querySelector("#distillbtn").onclick=()=>distillLedger(root,id,false);
 }
 function kmColor(kind){return({goal:"#378ADD",ask:"#378ADD",decision:"var(--cc)",rule:"var(--cc)",breakthrough:"var(--cx)",finding:"var(--cx)",deadend:"#EF9F27",artifact:"var(--cx)",wip:"#888780"}[kind]||"var(--tx3)")}

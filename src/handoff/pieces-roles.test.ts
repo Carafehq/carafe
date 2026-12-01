@@ -15,7 +15,13 @@ describe("codex response_item message roles", () => {
     expect(lines(codexMessage(1, "assistant", "I'll look through the workspace first."))).toEqual(["**assistant:** I'll look through the workspace first."]);
     expect(lines(codexMessage(2, "developer", "<permissions instructions>\nFilesystem sandboxing…"))).toEqual(["**system:** <permissions instructions>\nFilesystem sandboxing…"]);
     expect(lines(codexMessage(3, "user", "<environment_context>\n<cwd>/Users/x</cwd>\n</environment_context>"))).toEqual(["**system:** <environment_context>\n<cwd>/Users/x</cwd>\n</environment_context>"]);
-    // The prompt echo: event_msg user_message already carries the turn.
-    expect(lines(codexMessage(4, "user", "find the acme repo"))).toEqual([]);
+    // The response_item is the only prompt carrier in the new shape.
+    expect(lines(codexMessage(4, "user", "find the acme repo"))).toEqual(["**user:** find the acme repo"]);
+  });
+
+  test("a role-user response_item stored under stale assistant kind still renders as user", () => {
+    const stale = codexMessage(4, "user", "find the acme repo");
+    expect(stale.kind).toBe("assistant");
+    expect(extractPieces([stale], {}, {})[0]!.lines).toEqual(["**user:** find the acme repo"]);
   });
 });

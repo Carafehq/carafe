@@ -130,4 +130,22 @@ describe("carafe skills", () => {
     expect(codex.result).toBe(0);
     expect(existsSync(codexPath())).toBe(true);
   });
+
+  test("--only-installed refreshes existing files and leaves missing targets alone", () => {
+    const claude = capture(() => runSkills("install", { claude: true })).result;
+    expect(claude).toBe(0);
+    const before = readFileSync(claudePath(), "utf8");
+    writeFileSync(claudePath(), `${before}\nstale\n`);
+    const run = capture(() => runSkills("install", { onlyInstalled: true }));
+    expect(run.result).toBe(0);
+    expect(readFileSync(claudePath(), "utf8")).toBe(CLAUDE_SKILL);
+    expect(existsSync(codexPath())).toBe(false);
+    expect(run.output).toContain("updated");
+  });
+
+  test("--only-installed succeeds when neither target exists", () => {
+    const run = capture(() => runSkills("install", { onlyInstalled: true }));
+    expect(run.result).toBe(0);
+    expect(run.output).toBe("");
+  });
 });

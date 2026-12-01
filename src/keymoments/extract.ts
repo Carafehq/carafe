@@ -52,8 +52,8 @@ function clip(s: string, n: number): string {
 // when the same result shows a clean exit. RICH signals name the failure; EXIT
 // catches non-zero process exits (covers test/build failures generically).
 const RICH_FAIL_RE = /error TS\d|Traceback \(most recent call last\)|\bfatal:|\bnpm ERR!|\bAssertionError\b|panic:|✗|✖/;
-const EXIT_FAIL_RE = /\bexit(?:ed with)? code [1-9]\d*\b/i;
-const SUCCESS_RE = /\bexit(?:ed with)? code 0\b|\b0 failed\b/i;
+const EXIT_FAIL_RE = /\bexit(?:ed)?(?:\s+with)?\s+code\s*:?\s*[1-9]\d*\b/i;
+const SUCCESS_RE = /\bexit(?:ed)?(?:\s+with)?\s+code\s*:?\s*0\b|\b0 failed\b/i;
 const REVERSAL_RE = /\bgit\s+(revert|reset\s+--hard|checkout\s+--|stash)\b/;
 const PR_LINK_RE = /\bhttps?:\/\/\S*pr-link\S*|\bpr-link(?:\s+\S+)?\s+https?:\/\/\S+/i;
 

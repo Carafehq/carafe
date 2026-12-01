@@ -1,9 +1,9 @@
-import { existsSync, mkdirSync, readFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync } from "fs";
 import { dirname, join, resolve } from "path";
 import type { SessionDistillate } from "../format/distillate";
 import { atomicWriteFileSync, type CarafeStore } from "../format/store";
-import { listSessions } from "../query/sessions";
 import { readIndexCatalog, readStoredDistillate, sessionIndexFreshness, sessionIndexPath, type SessionIndexFreshness } from "../search/session-index";
+import { workspaceRoot } from "../board/workspace";
 
 export interface ArmedReflex {
   sessionId: string;
@@ -48,6 +48,20 @@ function containsCwd(parent: string, child: string): boolean {
   const prefix = normalizedCwd(parent);
   const target = normalizedCwd(child);
   return target === prefix || target.startsWith(prefix === "/" ? "/" : `${prefix}/`);
+}
+
+/** A cwd prefix is not a project boundary. Resolve both sides to their
+ * workspace identity first, then allow a nested workspace only when it is
+ * actually below the current workspace. This keeps `/projects/app` from
+ * inheriting memory from `/projects`. */
+function inWorkspace(currentCwd: string, candidateCwd: string): boolean {
+  const current = normalizedCwd(workspaceRoot(currentCwd));
+  const candidate = normalizedCwd(workspaceRoot(candidateCwd));
+  // A few legacy synthetic stores use paths that were never created. Preserve
+  // their old project-prefix semantics only for that impossible-on-disk case;
+  // real workspaces are always compared by workspace root.
+  if (!existsSync(currentCwd) && !existsSync(candidateCwd)) return containsCwd(candidateCwd, currentCwd);
+  return candidate === current || candidate.startsWith(current === "/" ? "/" : `${current}/`);
 }
 
 export function armReflex(store: CarafeStore, session: SessionDistillate, opts: { cwd?: string; armedAtSeq: number; tailStartSeq: number }): ArmedReflex {
@@ -105,21 +119,37 @@ export interface ReflexSessionSource {
 
 interface SessionRow { tool: string; sessionId: string; cwd?: string | null; sidechain?: boolean; endTs?: string | null; startTs?: string | null }
 
+/** Hook-only fallback for stores that predate the watcher's catalog. Keeping
+ * this local avoids loading/querying the full session listing on every prompt. */
+function storedSessions(store: CarafeStore): SessionDistillate[] {
+  const out: SessionDistillate[] = [];
+  try {
+    for (const tool of readdirSync(join(store.root, "distillate"))) {
+      let ids: string[] = [];
+      try { ids = readdirSync(join(store.root, "distillate", tool)).filter((name) => name.endsWith(".json")); } catch { continue; }
+      for (const name of ids) {
+        try { out.push(JSON.parse(readFileSync(join(store.root, "distillate", tool, name), "utf8")) as SessionDistillate); } catch { /* skip one corrupt record */ }
+      }
+    }
+  } catch { /* empty store */ }
+  return out;
+}
+
 /** All indexed project sessions that can answer for a cwd: armed ones first,
  * then newest first. Stale indexes are deliberately eligible: stale memory is
  * more useful than silent memory. */
 export function sessionsForCwd(
   store: CarafeStore,
   cwd: string,
-  opts: { maxSessions?: number; currentSessionId?: string } = {},
+  opts: { maxSessions?: number; currentSessionId?: string; currentSessionTool?: string } = {},
 ): ReflexSessionSource[] {
   const maxSessions = Math.max(0, opts.maxSessions ?? 12);
   const target = normalizedCwd(cwd);
-  const armedRows = loadReflexState(store).armed.filter((row) => containsCwd(row.cwd, target));
+  const armedRows = loadReflexState(store).armed.filter((row) => inWorkspace(target, row.cwd));
   const armedBySession = new Map<string, ArmedReflex>();
   for (const row of armedRows) armedBySession.set(`${row.tool}\0${row.sessionId}`, row);
   const key = (row: SessionRow): string => `${row.tool}\0${row.sessionId}`;
-  const eligible = (row: SessionRow): boolean => !row.sidechain && !!row.cwd && containsCwd(row.cwd, target) && existsSync(sessionIndexPath(store, row));
+  const eligible = (row: SessionRow): boolean => !row.sidechain && !!row.cwd && inWorkspace(target, row.cwd) && existsSync(sessionIndexPath(store, row));
   const order = (a: SessionRow, b: SessionRow): number => (Number(armedBySession.has(key(b))) - Number(armedBySession.has(key(a))))
     || (b.endTs ?? b.startTs ?? "").localeCompare(a.endTs ?? a.startTs ?? "")
     || a.tool.localeCompare(b.tool) || a.sessionId.localeCompare(b.sessionId);
@@ -131,10 +161,11 @@ export function sessionsForCwd(
     ? catalog.filter(eligible).sort(order).slice(0, maxSessions)
         .map((entry) => readStoredDistillate(store, entry.tool, entry.sessionId))
         .filter((session): session is SessionDistillate => session != null)
-    : listSessions(store).filter(eligible).sort(order).slice(0, maxSessions);
+    : storedSessions(store).filter(eligible).sort(order).slice(0, maxSessions);
   return sessions.map((session) => {
     const armed = armedBySession.get(key(session));
     const current = opts.currentSessionId != null
+      && (opts.currentSessionTool == null || session.tool === opts.currentSessionTool)
       && (session.sessionId === opts.currentSessionId || session.internalSessionId === opts.currentSessionId);
     return {
       session,

@@ -76,14 +76,14 @@ describe("the bench's v6 invariants", () => {
   test("a missing-answers warning below the fifth line fails", () => {
     const late = ["# Handoff: x", "", "- session: y", "- repos: none", "- started in: /tmp", "", "_No answers file. Ask the outgoing agent to run: carafe handoff y --questions_"].join("\n");
     expect(checkInvariants(late).find((one) => one.name === "missing answers warned in the first five lines")!.ok).toBe(false);
-    const early = ["# Handoff: x", "> **No outgoing-agent answers.** ask them", "", "_No answers file. Ask the outgoing agent to run: carafe handoff y --questions_"].join("\n");
+    const early = ["# Handoff: x", "**No outgoing-agent answers.** ask them", "", "_No answers file. Ask the outgoing agent to run: carafe handoff y --questions_"].join("\n");
     expect(checkInvariants(early).find((one) => one.name === "missing answers warned in the first five lines")!.ok).toBe(true);
   });
 
   test("a file with none of these problems passes every invariant it can", () => {
     const clean = [
       "# Handoff: x",
-      "> **No outgoing-agent answers.** This file is extraction only.",
+      "**No outgoing-agent answers.** This file is extraction only.",
       "",
       "- repos: /tmp/backend (7 tool calls)",
       "",

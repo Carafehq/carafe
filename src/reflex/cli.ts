@@ -9,8 +9,22 @@ import { buildSessionIndex, sessionIndexesSize } from "../search/session-index";
 import { CODEX_TRUST_NOTICE, HOOK_TARGETS, hookTargetLabel, installReflexHook, reflexHookInstalled, uninstallReflexHook, type HookTarget } from "./installer";
 import { reflex } from "./reflex";
 import { armReflex, disarmReflex, loadReflexState, reflexIndexFreshness, sessionsForCwd } from "./state";
+import { boardPromptContext, logBoardWarning, preToolBoardWarning, sessionIdentity } from "../board/surface";
 
 const HOOK_BUDGET_MS = 800;
+
+/** Which tool sent this hook payload. Claude Code's payloads carry a
+ * `transcript_path` under `.claude/` and a `hook_event_name`; Codex's rollout
+ * path lives under `.codex/` as `rollout-*.jsonl` and carries a `turn_id`. The
+ * path is checked first so a Codex payload that mirrors Claude's field names is
+ * still labelled Codex. */
+export function resolveHookTarget(input: Record<string, unknown>): HookTarget {
+  const transcript = typeof input.transcript_path === "string" ? input.transcript_path : "";
+  if (/(^|[\\/])\.codex([\\/]|$)|[\\/]rollout-[^\\/]*\.jsonl$/i.test(transcript)) return "codex";
+  if (/(^|[\\/])\.claude([\\/]|$)/i.test(transcript)) return "claude";
+  if (typeof input.turn_id === "string") return "codex";
+  return /\.jsonl$/i.test(transcript) || Object.prototype.hasOwnProperty.call(input, "hook_event_name") ? "claude" : "codex";
+}
 
 function option(args: string[], name: string): string | undefined {
   const index = args.indexOf(`--${name}`);
@@ -48,8 +62,7 @@ async function runHook(): Promise<number> {
     if (overBudget()) return 0;
     const input = JSON.parse(raw) as Record<string, unknown>;
     try { rememberCaller(store, input); } catch { /* identity persistence must not break the reflex */ }
-    // Claude Code sends `user_prompt`; Codex sends `prompt`. Same contract otherwise.
-    const tool: HookTarget = typeof input.user_prompt === "string" ? "claude" : "codex";
+    const tool = resolveHookTarget(input);
     const turnText = typeof input.user_prompt === "string" ? input.user_prompt : typeof input.prompt === "string" ? input.prompt : null;
     const cwd = typeof input.cwd === "string" ? input.cwd : null;
     const sessionId = typeof input.session_id === "string" ? input.session_id : null;
@@ -57,11 +70,54 @@ async function runHook(): Promise<number> {
     // The raw id finds the captured session to exclude (its own last chapter);
     // suppression state is per tool, so a Claude and a Codex session that happen
     // to share an id and a cwd never silence each other.
-    const sessions = sessionsForCwd(store, cwd, { currentSessionId: sessionId });
-    if (!sessions.length || overBudget()) return 0;
-    const result = reflex({ store, sessions, cwd, turnText, receiverId: `${tool}:${sessionId}` });
-    if (!result.text || overBudget()) return 0;
-    process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: result.text } }));
+    const boardSession = sessionIdentity(tool === "claude" ? "claude-code" : "codex", sessionId, typeof input.title === "string" ? input.title : "untitled");
+    const board = boardPromptContext(store.root, cwd, boardSession, turnText);
+    if (board.includes("⚠ ")) {
+      const path = /^⚠\s+([^:]+):/m.exec(board)?.[1] ?? "unknown";
+      logBoardWarning(store.root, boardSession, path, board.replace(/\s+/g, " ").slice(0, 300));
+    }
+    const sessions = sessionsForCwd(store, cwd, { currentSessionId: sessionId, currentSessionTool: tool === "claude" ? "claude-code" : "codex" });
+    if ((!sessions.length && !board) || overBudget()) return 0;
+    const result = sessions.length ? reflex({ store, sessions, cwd, turnText, receiverId: `${tool}:${sessionId}` }) : { text: "" };
+    const additionalContext = [result.text, board].filter(Boolean).join("\n");
+    if (!additionalContext || overBudget()) return 0;
+    process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext } }));
+    return 0;
+  } catch (error) {
+    if (store) logHookError(store, error);
+    return 0;
+  }
+}
+
+function toolPaths(input: Record<string, unknown>): string[] {
+  const raw = input.tool_input;
+  if (!raw || typeof raw !== "object") return [];
+  const record = raw as Record<string, unknown>;
+  const out: string[] = [];
+  for (const key of ["file_path", "path"]) if (typeof record[key] === "string") out.push(record[key] as string);
+  for (const key of ["edits", "files"]) if (Array.isArray(record[key])) for (const row of record[key] as unknown[]) if (row && typeof row === "object") for (const field of ["file_path", "path"]) if (typeof (row as Record<string, unknown>)[field] === "string") out.push((row as Record<string, unknown>)[field] as string);
+  return [...new Set(out)];
+}
+
+async function runPreToolHook(): Promise<number> {
+  let store: CarafeStore | null = null;
+  try {
+    store = new CarafeStore();
+    const input = JSON.parse(await Bun.stdin.text()) as Record<string, unknown>;
+    const name = typeof input.tool_name === "string" ? input.tool_name : typeof input.name === "string" ? input.name : "";
+    if (!/^(?:Edit|Write|MultiEdit)$/i.test(name)) return 0;
+    const cwd = typeof input.cwd === "string" ? input.cwd : null;
+    const id = typeof input.session_id === "string" ? input.session_id : null;
+    if (!cwd || !id) return 0;
+    if (resolveHookTarget(input) !== "claude") return 0;
+    const session = sessionIdentity("claude-code", id, "untitled");
+    for (const path of toolPaths(input)) {
+      const warning = preToolBoardWarning(store.root, cwd, session, [path]);
+      if (!warning) continue;
+      logBoardWarning(store.root, session, path, warning);
+      process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: warning } }));
+      return 0;
+    }
     return 0;
   } catch (error) {
     if (store) logHookError(store, error);
@@ -110,6 +166,7 @@ const USAGE = `usage: carafe reflex <id|latest|current> --turn "<text>" [--recei
 
 export async function runReflexCli(args: string[]): Promise<number> {
   if (has(args, "hook")) return runHook();
+  if (has(args, "pretool")) return runPreToolHook();
   const positional = positionals(args);
   const sub = positional[0];
   const store = new CarafeStore();

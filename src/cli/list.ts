@@ -11,6 +11,9 @@ export interface SessionListRow {
   startTs: string | null; endTs: string | null; lastActivityTs: string | null;
   internal: boolean; sourceKind: string | null; spawned: boolean;
   eventCount: number; subsessions: number;
+  pages?: SessionDistillate["pages"];
+  handoffSourceId: string | null; handoffSourceResolved: boolean | null; continuedBy: string[];
+  copyOf?: string; copyReason?: "moved"; forkOf?: string; forkAtTs?: string; releasedAt?: string; releasedReason?: string; forks?: string[];
 }
 
 function selected(opts: { tool?: string; all?: boolean; interactive?: boolean }): { sessions: SessionDistillate[]; h: ReturnType<typeof listWithHierarchy> } {
@@ -18,7 +21,7 @@ function selected(opts: { tool?: string; all?: boolean; interactive?: boolean })
   const h = listWithHierarchy(store);
   let sessions = h.sessions;
   // hide sub-agent + spawned-subsession noise by default
-  if (!opts.all) sessions = sessions.filter((d) => !d.sidechain && !h.parentOf[d.sessionId] && !isNoise(d));
+  if (!opts.all) sessions = sessions.filter((d) => !d.sidechain && !h.parentOf[d.sessionId] && !isNoise(d, store));
   // Spawned workers stay VISIBLE by default — agents search this list for past
   // work — but `--interactive` narrows it to sessions a human actually opened.
   if (opts.interactive && !opts.all) sessions = sessions.filter((d) => !isSpawned(d));
@@ -36,6 +39,14 @@ export function listRows(opts: { limit?: number; tool?: string; all?: boolean; i
     lastActivityTs: d.lastActivityTs ?? null, internal: d.internal === true,
     sourceKind: d.sourceKind ?? null, spawned: isSpawned(d),
     eventCount: d.eventCount, subsessions: (h.childrenOf[d.sessionId] ?? []).length,
+    pages: d.pages,
+    handoffSourceId: d.handoffSourceId ?? null,
+    handoffSourceResolved: d.handoffSourceId ? d.handoffSourceResolved !== false : null,
+    continuedBy: (h.continuedBy[d.sessionId] ?? []).map((child) => child.sessionId),
+    ...(d.copyOf ? { copyOf: d.copyOf, ...(d.copyReason ? { copyReason: d.copyReason } : {}) } : {}),
+    ...(d.forkOf ? { forkOf: d.forkOf, ...(d.forkAtTs ? { forkAtTs: d.forkAtTs } : {}) } : {}),
+    ...(d.releasedAt ? { releasedAt: d.releasedAt, ...(d.releasedReason ? { releasedReason: d.releasedReason } : {}) } : {}),
+    ...((h.forksOf[d.sessionId] ?? []).length ? { forks: h.forksOf[d.sessionId]!.map((child) => child.sessionId) } : {}),
   }));
 }
 
@@ -73,6 +84,20 @@ export function runList(opts: { limit?: number; tool?: string; all?: boolean; in
     const title = gear + (d.title ?? d.sessionId).slice(0, 62);
     const subs = (h.childrenOf[d.sessionId] ?? []).length;
     console.log(`  ${tag}  ${when}  ${d.sessionId.slice(0, 10)}  ${title}${subs ? `  [+${subs} sub]` : ""}`);
+    if (d.handoffSourceId) {
+      const source = h.sessions.find((candidate) => candidate.sessionId === d.handoffSourceId);
+      const sourceTitle = source?.title ?? (d.handoffSourceResolved === false ? "(unresolved source)" : "(untitled)");
+      console.log(`      ↳ continues ${d.handoffSourceId.slice(0, 10)} ${sourceTitle}`);
+    }
+    if (d.copyOf) {
+      const source = h.sessions.find((candidate) => candidate.sessionId === d.copyOf);
+      console.log(`      ↳ ${d.copyReason === "moved" ? "moved to" : "copy of"} ${d.copyOf.slice(0, 10)} ${source?.title ?? "(unresolved source)"}`);
+    }
+    if (d.forkOf) {
+      const source = h.sessions.find((candidate) => candidate.sessionId === d.forkOf);
+      console.log(`      ↳ forked from ${d.forkOf.slice(0, 10)} ${source?.title ?? "(unresolved source)"}`);
+    }
+    if (d.releasedAt) console.log(`      ↳ deleted in app (${d.releasedReason ?? "unknown reason"})`);
   }
   console.log(`\nhand one off:  carafe handoff <id>`);
 }

@@ -4,11 +4,12 @@
  * traces (grep across sessions) when you need the exact line, not just the session.
  */
 import { CarafeStore } from "../format/store";
-import { SearchIndex } from "../search/index";
-import { currentSession, findSession, latestSession, listSessions } from "../query/sessions";
+import { SEARCH_REFRESH_THRESHOLD, SearchIndex } from "../search/index";
+import { currentSession, findSession, isNoise, latestSession, listSessions } from "../query/sessions";
 import { readSession } from "../format/sessions";
 import { extractPieces } from "../handoff/pieces";
 import { SessionIndex } from "../search/session-index";
+import { watcherHeartbeatFresh } from "./watch-heartbeat";
 
 const TAG: Record<string, string> = { "claude-code": "CC", codex: "CX" };
 
@@ -18,8 +19,14 @@ export function runSearch(query: string, opts: { limit?: number; tool?: string; 
   if (opts.deep) return deepSearch(store, query, opts);
 
   const idx = new SearchIndex(store);
-  if (idx.isStale()) { process.stderr.write("indexing… "); const r = idx.reindex(); process.stderr.write(`${r.indexed} updated / ${r.total} sessions\n`); }
-  const hits = idx.search(query, { limit: opts.limit, tool: opts.tool, includeSidechain: opts.all });
+  const pending = idx.pendingCount();
+  if (pending > SEARCH_REFRESH_THRESHOLD) {
+    if (watcherHeartbeatFresh(store.root)) process.stderr.write(`search index is ${pending} sessions behind; the watcher is catching up\n`);
+    else process.stderr.write(`search index is ${pending} sessions behind; run: carafe reindex\n`);
+  } else if (pending > 0) {
+    process.stderr.write("indexing… "); const r = idx.reindex(); process.stderr.write(`${r.indexed} updated / ${r.total} sessions\n`);
+  }
+  const hits = idx.search(query, { limit: opts.limit, tool: opts.tool, includeSidechain: opts.all, includeHidden: opts.all });
   idx.close();
 
   if (!hits.length) { console.log(`no sessions match "${query}". try --deep for a line-level search across full traces.`); return; }
@@ -62,7 +69,7 @@ function sessionSearch(store: CarafeStore, query: string, sessionArg: string, li
 function deepSearch(store: CarafeStore, query: string, opts: { limit?: number; tool?: string; all?: boolean }): void {
   let re: RegExp;
   try { re = new RegExp(query, "i"); } catch { console.error("bad pattern"); process.exit(1); }
-  let sessions = listSessions(store).filter((d) => (opts.all ? true : !d.sidechain) && (opts.tool ? d.tool === opts.tool : true));
+  let sessions = listSessions(store).filter((d) => (opts.all ? true : !d.sidechain && !isNoise(d, store)) && (opts.tool ? d.tool === opts.tool : true));
   const limit = opts.limit ?? 40;
   let shown = 0, sessionsWith = 0, scanned = 0;
   process.stderr.write(`deep-scanning ${sessions.length} sessions…\n`);

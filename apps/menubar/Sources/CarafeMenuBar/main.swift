@@ -190,6 +190,7 @@ enum CaptureHealth {
   case capturing(indexing: Int?) // service running, lock held; indexing = sessions still queued (nil = unknown)
   case building(String, Int?)    // one big index build in progress (title, queued after it)
   case catchingUp(String)        // started recently: capturing first, then the backlog a restart owes (detail line)
+  case starting                  // launchd has started the process, but Carafe has not acquired its lock yet
   case degraded(String)          // service present but not running / lock dead / watcher stalled
   case stopped                   // no service installed
   case pending(starting: Bool)   // Start/Pause clicked; waiting for the service to confirm
@@ -198,12 +199,19 @@ enum CaptureHealth {
   /// a build in progress is allowed much longer (a 50K-event session takes minutes).
   static let stallSeconds = 300
   static let buildStallSeconds = 900
+  static let startupGraceSeconds = 600
 
   static func probe() -> CaptureHealth {
     let r = CLI.run(["service", "status"])
     CLI.lastStatus = r.out
     guard r.code == 0 else { return .stopped }
-    let out = r.out
+    return classify(r.out)
+  }
+
+  /// Classifies a status response without running the CLI, so startup timing
+  /// stays deterministic in tests and the menu can distinguish launchd delay
+  /// from a genuinely degraded capture process.
+  static func classify(_ out: String, now: Date = Date()) -> CaptureHealth {
     let running = value(of: "service running", in: out) == "yes"
     let lockAlive = value(of: "watch lock", in: out)?.contains("alive") ?? false
     if running && lockAlive {
@@ -227,6 +235,13 @@ enum CaptureHealth {
       return .capturing(indexing: queued)
     }
     if value(of: "service file", in: out)?.hasPrefix("present") ?? false {
+      if running,
+         let started = isoDate(value(of: "process started", in: out)),
+         now.timeIntervalSince(started) >= 0,
+         now.timeIntervalSince(started) < TimeInterval(startupGraceSeconds),
+         !hasHeartbeatAfter(started, in: out) {
+        return .starting
+      }
       return .degraded(running ? "watcher has no live lock" : "service not running")
     }
     return .stopped
@@ -234,7 +249,7 @@ enum CaptureHealth {
 
   var symbolName: String {
     switch self {
-    case .capturing, .building, .catchingUp: return "cup.and.saucer.fill"
+    case .capturing, .building, .catchingUp, .starting: return "cup.and.saucer.fill"
     case .degraded: return "cup.and.saucer"
     case .stopped: return "exclamationmark.circle"
     case .pending(let starting): return starting ? "cup.and.saucer.fill" : "cup.and.saucer"
@@ -251,10 +266,21 @@ enum CaptureHealth {
       let rest = queued.map { $0 > 0 ? " · \($0) more queued" : "" } ?? ""
       return "Capturing · indexing “\(title)”\(rest)"
     case .catchingUp: return "Catching up after restart…"
+    case .starting: return "Starting capture…"
     case .degraded(let why): return "Capture degraded — \(why)"
     case .stopped: return "Capture is OFF"
     case .pending(let starting): return starting ? "Starting capture…" : "Pausing capture…"
     }
+  }
+
+  private static func isoDate(_ value: String?) -> Date? {
+    guard let value else { return nil }
+    return ISO8601DateFormatter().date(from: value)
+  }
+
+  private static func hasHeartbeatAfter(_ processStart: Date, in output: String) -> Bool {
+    guard let heartbeat = isoDate(value(of: "heartbeat", in: output)) else { return false }
+    return heartbeat >= processStart
   }
 }
 
@@ -607,7 +633,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     button.appearsDisabled = false
     let target: CGFloat
     switch h {
-    case .capturing, .building, .catchingUp: target = CarafeMark.idleLevel
+    case .capturing, .building, .catchingUp, .starting: target = CarafeMark.idleLevel
     case .degraded, .stopped: target = 0
     case .pending(let starting): target = starting ? 0 : 0 // empty while starting: it fills when confirmed
     }
@@ -714,7 +740,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(.separator())
 
     switch health {
-    case .capturing, .building, .catchingUp, .degraded:
+    case .capturing, .building, .catchingUp, .starting, .degraded:
       menu.addItem(item("Pause Capture", #selector(disableCapture)))
     case .stopped:
       menu.addItem(item("Start Capture", #selector(enableCapture)))
@@ -885,7 +911,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let self else { return }
         let arrived: Bool
         switch h {
-        case .capturing, .building, .catchingUp: arrived = starting
+        case .capturing, .building, .catchingUp, .starting: arrived = starting
         case .stopped: arrived = !starting
         case .degraded, .pending: arrived = false
         }

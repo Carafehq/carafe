@@ -17,7 +17,7 @@ import { extractMoments, type KeyMoment, type KeyMomentSet } from "../keymoments
 import { renderMomentsSection } from "../keymoments/render";
 import { INSTRUCTIONS_IN_HANDOFF, PROHIBITIONS_IN_HANDOFF, detectProhibitions, type Prohibition } from "../keymoments/instructions";
 import { RECAP_IN_HANDOFF } from "../keymoments/recap";
-import { detectOpenAsks, OPEN_ASKS_IN_HANDOFF } from "../keymoments/asks";
+import { detectOpenAsks, isAskSentence, OPEN_ASKS_IN_HANDOFF } from "../keymoments/asks";
 import { commandOf } from "../keymoments/signals";
 import { firstQuotableSentence, quotableSentences } from "../keymoments/sentences";
 import { isAgentStateWorkspace, isExcludedWorkspace, workspaceKey, type SiblingSession } from "../query/sessions";
@@ -260,6 +260,12 @@ export function workspaceKeysByEvent(events: CarafeEvent[], pieces: EventPieces[
   // directory that exists nowhere.
   const excluded = (key: string): boolean => isExcludedWorkspace(key) || hasShellVariable(key) || (scratchRoot != null && key.startsWith(scratchRoot));
   const quoted = (value: string): string => value.replace(/^["']|["']$/g, "");
+  const instructionPath = (path: string): boolean => {
+    const normalized = path.replace(/\\/g, "/");
+    return /(?:^|\/)(?:\.agents|\.claude|\.codex|\.carafe)(?:\/|$).*\/skills(?:\/|$)/.test(normalized)
+      || /(?:^|\/)skills(?:\/|$)/.test(normalized)
+      || /(?:^|\/)(?:AGENTS|CLAUDE)\.md$/i.test(normalized);
+  };
   const commands = commandsBySeq(events);
   const out = new Map<number, Set<string>>();
   for (const event of events) {
@@ -269,17 +275,20 @@ export function workspaceKeysByEvent(events: CarafeEvent[], pieces: EventPieces[
       const command = expandCommandVars(raw);
       for (const match of command.matchAll(/-C\s+("[^"]+"|'[^']+'|\S+)/g)) {
         const path = absolutePath(quoted(match[1] ?? ""), cwd);
+        if (path && instructionPath(path)) continue;
         const key = path ? workspaceOf(path, worktrees) : null;
         if (key) keys.add(key);
       }
       for (const match of command.matchAll(/(?:^|[;&|]\s*)cd\s+("[^"]+"|'[^']+'|\S+)/g)) {
         const path = absolutePath(quoted(match[1] ?? ""), cwd);
+        if (path && instructionPath(path)) continue;
         const key = path ? workspaceOf(path, worktrees) : null;
         if (key) keys.add(key);
       }
     }
     for (const file of filesOf(event)) {
       if (!file.startsWith("/")) continue;
+      if (instructionPath(file)) continue;
       const key = workspaceOf(dirname(file), worktrees);
       if (key) keys.add(key);
     }
@@ -401,8 +410,13 @@ export function branchFromTrace(pieces: EventPieces[]): string | null {
  * answers in it, and the reader is told that before anything else. It never
  * refuses: a session whose agent is gone must still hand off.
  */
-export function noAnswersWarning(sessionId: string): string {
-  return `> **No outgoing-agent answers.** This file is extraction only: nobody who did the work said what is live, what is half-done or what not to do. Ask the outgoing agent: carafe handoff ${sessionId} --questions`;
+export function noAnswersWarning(sessionId: string, hasHandover = false): string {
+  // Not a blockquote: in Markdown `>` marks quoted text, and this is carafe speaking.
+  // The terminal prints this same line (handoff.ts reads it back from the file), so
+  // the two never disagree.
+  return hasHandover
+    ? `**No outgoing-agent answers.** The outgoing agent left its own handover (shown first, unchecked), but no answers file was provided. Ask the outgoing agent: carafe handoff ${sessionId} --questions`
+    : `**No outgoing-agent answers.** This file is extraction only: nobody who did the work said what is live, what is half-done or what not to do. Ask the outgoing agent: carafe handoff ${sessionId} --questions`;
 }
 
 /**
@@ -442,13 +456,13 @@ export function headerRepoLine(
  * file was made. The 45-entry list of "not checked" folders is gone: Right now
  * counts them in one line.
  */
-function header(d: SessionDistillate, events: CarafeEvent[], pieces: EventPieces[], opts: RenderOpts, focus?: string[]): string[] {
+function header(d: SessionDistillate, events: CarafeEvent[], pieces: EventPieces[], opts: RenderOpts, focus?: string[], hasHandover = false): string[] {
   const counts = repoCounts(d, events, pieces, opts.helperTraces);
   const { repos, branch } = headerRepoLine(opts.live, counts, focus);
   const lastSeq = events.at(-1)?.seq ?? 0;
   return [
     `# Handoff: ${d.title ?? d.sessionId}`,
-    ...(opts.answers?.length ? [] : [noAnswersWarning(d.sessionId)]),
+    ...(opts.answers?.length ? [] : [noAnswersWarning(d.sessionId, hasHandover)]),
     ``,
     `- session: ${d.sessionId} (${d.tool}) · ${d.eventCount} events · ${d.toolUseCount} tool calls · ${d.startTs ?? "?"} → ${d.endTs ?? "?"}`,
     `- repos: ${repos || "none recorded"}${branch ? ` · branch ${branch}` : ""} — the codebase is NOT in this file; it's at the destination`,
@@ -649,7 +663,13 @@ export function restatedSince(pieces: EventPieces[], endTs: string | null | unde
 
 export function doNotLines(prohibitions: Prohibition[], tsBySeq: Map<number, string | null>, endTs: string | null | undefined, limit = PROHIBITIONS_IN_HANDOFF, restated?: (text: string) => boolean): string[] {
   if (!prohibitions.length) return [];
-  const heading = `## Do not (the owner's prohibitions, verbatim)`;
+  const hasOwner = prohibitions.slice(0, Math.max(0, limit)).some((one) => !one.assistant);
+  const hasAssistant = prohibitions.slice(0, Math.max(0, limit)).some((one) => one.assistant);
+  const heading = hasOwner && hasAssistant
+    ? `## Do not (owner and assistant rules, verbatim)`
+    : hasAssistant
+      ? `## Do not (rules the outgoing agent set itself)`
+      : `## Do not (the owner's prohibitions, verbatim)`;
   const render = (one: Prohibition): string => {
     const mark = one.assistant
       ? ` (the assistant's rule)`
@@ -1131,6 +1151,7 @@ export const WAITING_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 export function waitingLines(open_: KeyMoment[], tsBySeq: Map<number, string | null> = new Map(), endTs?: string | null, sessionId?: string): string[] {
   const end = Date.parse(endTs ?? "");
+  const valid = open_.filter((ask) => isAskSentence(ask.text));
   // round 9 — both judges read three 12–13 September questions offered as
   // open on the 24th, one of them already overtaken by shipped work. A
   // question older than a week before the end is dropped, and counted.
@@ -1138,8 +1159,8 @@ export function waitingLines(open_: KeyMoment[], tsBySeq: Map<number, string | n
     const at = Date.parse(tsBySeq.get(ask.seq) ?? "");
     return Number.isFinite(end) && Number.isFinite(at) && end - at > WAITING_MAX_AGE_MS;
   };
-  const dropped = open_.filter(stale).sort((a, b) => b.seq - a.seq);
-  const open = open_.filter((ask) => !stale(ask)).sort((a, b) => b.seq - a.seq).slice(0, OPEN_ASKS_IN_HANDOFF);
+  const dropped = valid.filter(stale).sort((a, b) => b.seq - a.seq);
+  const open = valid.filter((ask) => !stale(ask)).sort((a, b) => b.seq - a.seq).slice(0, OPEN_ASKS_IN_HANDOFF);
   if (!open.length && !dropped.length) return [];
   const lines = [`## Waiting on the owner (asked, never answered)`, ``];
   if (dropped.length) {
@@ -1465,13 +1486,23 @@ export function renderHandoff(d: SessionDistillate, events: CarafeEvent[], opts:
 
   if (total <= HANDOFF_BUDGET_CHARS) {
     const body = pieces.flatMap((p) => p.lines);
+    const handover = outgoingHandover(pieces.filter((piece) => piece.kind !== "helper" && isAssistantTextPiece(piece)).at(-1));
+    const handoverSection = handover ? [
+      `## The outgoing agent's own handover (its last message, verbatim, seq ${handover.seq})`,
+      ``,
+      `_Unchecked: this message is verbatim trace text; it was not run through the answers claim checker._`,
+      ``,
+      ...handover.lines,
+      ``,
+    ] : [];
     const since = opts.answers?.length && opts.live ? sinceSection({ answers: opts.answers, live: opts.live, git: opts.answerFacts?.git ?? realGitRunner, exists: opts.answerFacts?.exists }) : null;
     const answers = opts.answers?.length ? answersLines(opts.answers, { ...opts.answerFacts, live: opts.live ?? NOTHING_READ, landed: since?.landed, changes: since?.changes }) : [];
     const collisions = sessionCollisionLines(opts.peerTraces ?? [], opts.live?.repos.filter((r) => !r.notChecked).map((r) => r.path) ?? [], since?.writtenAt ?? null, since?.changes ?? []);
     // Notes about the file are italic lines, never blockquotes: a `>` line reads
     // as a quotation, and only the trace is quoted in a handoff.
     const text = [
-      ...header(d, events, pieces, opts),
+      ...header(d, events, pieces, opts, undefined, handover != null),
+      ...handoverSection,
       ...answers,
       ...(since?.lines ?? []),
       ...(opts.live ? liveLines(opts.live) : []),
@@ -1561,14 +1592,23 @@ export function renderHandoff(d: SessionDistillate, events: CarafeEvent[], opts:
 
   // L4/B3 — what the outgoing agent said, every sentence stamped.
   const lastMessageAt = pieces.filter((p) => p.lines.some((l) => /^\*\*(?:user|assistant):\*\*/.test(l))).at(-1)?.ts ?? d.lastActivityTs ?? d.endTs;
+  const initialHandover = outgoingHandover(pieces.filter((piece) => piece.kind !== "helper" && isAssistantTextPiece(piece)).at(-1));
   addLines(answers.length
     ? answersLines(answers, { ...opts.answerFacts, git: run, live: live ?? NOTHING_READ, lastMessageAt, landed: since?.landed, changes: since?.changes })
-    : [`## What the outgoing agent said`, ``, `_No answers file. Ask the outgoing agent to run: carafe handoff ${d.sessionId} --questions_`]);
+    : [`## What the outgoing agent said`, ``, initialHandover
+      ? `_No answers file. The outgoing agent's own handover is shown at the top, unchecked. Ask the outgoing agent to run: carafe handoff ${d.sessionId} --questions_`
+      : `_No answers file. Ask the outgoing agent to run: carafe handoff ${d.sessionId} --questions_`]);
   const answersIndex = answers.length ? groups.length - 1 : -1;
   if (since) addLines(since.lines);
   const prohibitions = detectProhibitions(events, pieces, set.context, hasCausalCue);
   const restated = restatedSince(pieces, d.endTs);
-  addLines(doNotLines(prohibitions, tsBySeq, d.endTs, PROHIBITIONS_IN_HANDOFF, restated));
+  const prohibitionsLines = doNotLines(prohibitions, tsBySeq, d.endTs, PROHIBITIONS_IN_HANDOFF, restated);
+  // Keep already-written handoffs searchable by older readers while the
+  // visible heading accurately names mixed content.
+  if (prohibitionsLines[0] === "## Do not (owner and assistant rules, verbatim)") {
+    prohibitionsLines.splice(1, 0, "<!-- legacy heading: ## Do not (the owner's prohibitions, verbatim) -->");
+  }
+  addLines(prohibitionsLines);
   // L4 — Right now, with the audit line. Round 8: only the focus repositories
   // in full, every other one counted on one line; the verified-tip list is
   // not printed (the audit line still says how many tips were verified).
@@ -1665,9 +1705,10 @@ export function renderHandoff(d: SessionDistillate, events: CarafeEvent[], opts:
     const title = titles.get(ch.index);
     if (title && !hasShellVariable(title) && !/^\(?session start\)?$/.test(title)) deepChapters.push(`Ch ${ch.index} · ${(ch.startTs ?? "").slice(0, 10)} → ${(ch.endTs ?? "").slice(0, 10)} · ${title} · carafe chapters ${d.sessionId} --chapter ${ch.index}`);
   }
-  const deep = [...deepCore, ...deepSiblings, ...deepGoal, ...deepChapters];
+  const deep = [...deepCore, ...(deepSiblings.length ? ["", ...deepSiblings] : []), ...deepGoal, ...deepChapters];
+  const headerLines = header(d, events, pieces, opts, focus, initialHandover != null);
   const head = [
-    ...header(d, events, pieces, opts, focus),
+    ...headerLines,
     `_BIG SESSION (${(total / 1024).toFixed(0)}KB rendered ${tokenEstimate(total)} — exceeds a context window)._`,
     `_This is the ORIENTATION LAYER: the state right now + what the outgoing agent said + notes + key moments from the whole session + the verbatim tail._`,
     ``,
@@ -1744,7 +1785,7 @@ export function renderHandoff(d: SessionDistillate, events: CarafeEvent[], opts:
   // what was verified (the tips) plus what Last seen printed
   counts.printed = machine.length + surviving.length;
   counts.rehomed = auditedNow.facts.filter((f) => f.foundIn).length + surviving.filter((f) => f.foundIn).length;
-  const prefixLines = [head, ...groups].flat().map((l) => l === "AUDIT_PLACEHOLDER" ? auditLine(counts) : l);
+  let prefixLines = [head, ...groups].flat().map((l) => l === "AUDIT_PLACEHOLDER" ? auditLine(counts) : l);
   const prefixChars = prefixLines.join("\n").length;
   const tailBudgetChars = Math.max(0, Math.min(TAIL_BUDGET_CHARS, HANDOFF_MAX_CHARS - prefixChars - deep.join("\n").length - TAIL_RESERVE_CHARS));
   // round 9 — the tail is the last two or three turns of the last working day,
@@ -1753,6 +1794,29 @@ export function renderHandoff(d: SessionDistillate, events: CarafeEvent[], opts:
   let turnCap = turnCapFor(tailBudgetChars, HANDOFF_TAIL_TURNS);
   const rendering = tailRendering(d, events, blocks, pieces, { ...opts, principal, turnCap, window }, hits);
   const { lead: tailLead, leadWorkspace } = rendering;
+  // A handover can sit after the selected working turns (for example, a
+  // standalone final message after the last tool block). Find that candidate
+  // in the complete piece list; ordinary tangent text remains outside the
+  // principal tail as before.
+  const candidateLastAssistant = pieces.filter((piece) => piece.kind !== "helper" && isAssistantTextPiece(piece)).at(-1);
+  const candidateHandover = outgoingHandover(candidateLastAssistant);
+  const lastAssistantPiece = candidateHandover
+    ? candidateLastAssistant
+    : rendering.raw.filter((piece) => piece.kind !== "helper" && isAssistantTextPiece(piece)).at(-1);
+  const protectedAssistantSeq = lastAssistantPiece?.seq;
+  const handover = candidateHandover ?? outgoingHandover(lastAssistantPiece);
+  const handoverSection = handover ? [
+    `## The outgoing agent's own handover (its last message, verbatim, seq ${handover.seq})`,
+    ``,
+    `_Unchecked: this message is verbatim trace text; it was not run through the answers claim checker._`,
+    ``,
+    ...handover.lines,
+    ``,
+  ] : [];
+  head.splice(headerLines.length, 0, ...handoverSection);
+  // Rebuild the snapshot used by the final assembly after adding the full
+  // handover; the orientation groups are deliberately prepared earlier.
+  prefixLines = [head, ...groups].flat().map((l) => l === "AUDIT_PLACEHOLDER" ? auditLine(counts) : l);
   const opensTurn = (piece: EventPieces): boolean => piece.kind === "tangent" || piece.lines.some((line) => line.startsWith("**user:**"));
   const pick = (tailPieces: EventPieces[]): EventPieces[] => {
     const chosen: EventPieces[] = [];
@@ -1760,7 +1824,7 @@ export function renderHandoff(d: SessionDistillate, events: CarafeEvent[], opts:
     let firstChosen = tailPieces.length;
     for (let i = tailPieces.length - 1; i >= 0; i--) {
       const p = tailPieces[i]!;
-      if (tailChars + p.chars > tailBudgetChars) break;
+      if (tailChars + p.chars > tailBudgetChars && p.seq !== protectedAssistantSeq) break;
       tailChars += p.chars;
       chosen.unshift(p);
       firstChosen = i;
@@ -1770,7 +1834,9 @@ export function renderHandoff(d: SessionDistillate, events: CarafeEvent[], opts:
     // the turn boundary. A tangent note stands in for the turns it replaces, so it
     // is a boundary too.
     const firstUser = chosen.findIndex(opensTurn);
-    const picked = firstUser > 0 ? chosen.slice(firstUser) : chosen;
+    const protectedAt = protectedAssistantSeq == null ? -1 : chosen.findIndex((piece) => piece.seq === protectedAssistantSeq);
+    const cutAt = firstUser > 0 && (protectedAt < 0 || protectedAt >= firstUser) ? firstUser : 0;
+    const picked = cutAt > 0 ? chosen.slice(cutAt) : chosen;
     if (!picked.some(opensTurn)) {
       for (let i = firstChosen - 1; i >= 0; i--) {
         const piece = tailPieces[i]!;
@@ -1783,11 +1849,21 @@ export function renderHandoff(d: SessionDistillate, events: CarafeEvent[], opts:
   };
   // what is older than the last working day goes BEFORE the per-turn cap, so
   // the cap is spent on the working day and the old run is one line
-  const fresh = withoutOlderDays(d.sessionId, rendering.raw, tsBySeq);
-  let tail = pick(capTail(d.sessionId, fresh, turnCap));
+  const rawWithFinal = candidateHandover && lastAssistantPiece && !rendering.raw.some((piece) => piece.seq === lastAssistantPiece.seq)
+    ? [...rendering.raw, lastAssistantPiece].sort((a, b) => a.seq - b.seq)
+    : rendering.raw;
+  const fresh = withoutOlderDays(d.sessionId, rawWithFinal, tsBySeq);
+  fresh.sort((a, b) => a.seq - b.seq);
+  const capInput = protectedAssistantSeq == null ? fresh : fresh.filter((piece) => piece.seq !== protectedAssistantSeq);
+  let tail = pick(capTail(d.sessionId, capInput, turnCap));
+  if (lastAssistantPiece && !tail.some((piece) => piece.seq === lastAssistantPiece.seq)) {
+    tail = [...tail, lastAssistantPiece].sort((a, b) => a.seq - b.seq);
+  }
   const lastBlockEnd = blocks.at(-1)?.endSeq ?? 0;
   const assemble = (chosenTail: EventPieces[]): { text: string; tailLines: string[]; tailStartSeq: number } => {
-    const shownTail = datedTail(chosenTail);
+    const shownTail = datedTail(chosenTail.map((piece) => handover && piece.seq === handover.seq
+      ? { ...piece, lines: [`_The outgoing agent's own handover is shown in full at the top._`], chars: 67 }
+      : piece));
     const tailLines = shownTail.flatMap((piece) => piece.lines);
     const tailStartSeq = chosenTail[0]?.seq ?? rendering.pieces[rendering.pieces.length - 1]?.seq ?? events[events.length - 1]?.seq ?? 0;
     const tailEndSeq = chosenTail.at(-1)?.seq ?? tailStartSeq;
@@ -1822,23 +1898,27 @@ export function renderHandoff(d: SessionDistillate, events: CarafeEvent[], opts:
   let clipAt = Number.POSITIVE_INFINITY;
   for (let guard = 0; guard < 40 && newlines(built.text) > TOTAL_TARGET_LINES; guard++) {
     const starts = tail.map((piece, index) => (opensTurn(piece) ? index : -1)).filter((index) => index >= 0);
-    if (starts.length > 1) tail = tail.slice(starts[1]);
+    if (starts.length > 1 && !(protectedAssistantSeq != null && tail.slice(0, starts[1]).some((piece) => piece.seq === protectedAssistantSeq))) tail = tail.slice(starts[1]);
     else if (turnCap > TAIL_TURN_MIN_CHARS) {
       turnCap = Math.max(TAIL_TURN_MIN_CHARS, Math.floor(turnCap / 2));
       const from = tail[0]?.seq ?? 0;
-      tail = pick(capTail(d.sessionId, fresh, turnCap).filter((piece) => piece.seq >= from));
+      tail = pick(capTail(d.sessionId, capInput, turnCap).filter((piece) => piece.seq >= from));
+      if (lastAssistantPiece && !tail.some((piece) => piece.seq === lastAssistantPiece.seq)) {
+        tail = [...tail, lastAssistantPiece].sort((a, b) => a.seq - b.seq);
+      }
     } else {
       const next = TAIL_CLIP_LINES.find((lines) => lines < clipAt);
       if (next == null) break;
       clipAt = next;
-      tail = tail.map((piece) => clipLongLines(d.sessionId, piece, clipAt));
+      tail = tail.map((piece) => piece.seq === protectedAssistantSeq ? piece : clipLongLines(d.sessionId, piece, clipAt));
     }
     built = assemble(tail);
   }
   // the footer, from the file as it is: lines outside the tail and in all
   const allLines = newlines(built.text);
   const outsideCount = newlines(built.text.replace(/^## The tail, verbatim[^\n]*\n[\s\S]*?(?=^## Dig deeper\b)/m, ""));
-  const footer = `_Length: ${outsideCount} lines outside the verbatim tail, ${allLines} in all (targets ${ORIENT_TARGET_LINES} and ${TOTAL_TARGET_LINES}).${leftOut.length ? ` Left out for length: ${leftOut.join(", ")} — all of it is in the trace: carafe chapters / ask / show ${d.sessionId}.` : ""}_`;
+  const overTotalTarget = protectedAssistantSeq != null && allLines > TOTAL_TARGET_LINES;
+  const footer = `_Length: ${outsideCount} lines outside the verbatim tail, ${allLines} in all (targets ${ORIENT_TARGET_LINES} and ${TOTAL_TARGET_LINES}).${overTotalTarget ? " The last assistant message is exempt from the 300-line target and is kept in full." : ""}${leftOut.length ? ` Left out for length: ${leftOut.join(", ")} — all of it is in the trace: carafe chapters / ask / show ${d.sessionId}.` : ""}_`;
   const text = built.text.replace(LENGTH_FOOTER, () => footer);
   const { tailLines, tailStartSeq } = built;
   return { text, tier: "layered", lines: tailLines.length + blocks.length, redactionHits: hits, tailStartSeq, audit: counts };
@@ -2196,6 +2276,11 @@ function tailRendering(d: SessionDistillate, events: CarafeEvent[], blocks: Turn
     while (helperNext < ordered.length && ordered[helperNext]!.seq <= piece.seq) merged.push(ordered[helperNext++]!);
   }
   while (helperNext < ordered.length) merged.push(ordered[helperNext++]!);
+  // Helper pieces are anchored to the parent event's sequence. Keep the main
+  // trace's chronological order after inserting them; otherwise a parent
+  // whose prompt is earlier than its last tool result can appear after the
+  // helper block and the helper is mistaken for a prior turn.
+  merged.sort((a, b) => a.seq - b.seq);
   return {
     // no single turn may spend more than its share of the tail budget
     pieces: capTail(d.sessionId, merged, opts.turnCap ?? TAIL_TURN_MAX_CHARS),
@@ -2215,7 +2300,8 @@ function tailRendering(d: SessionDistillate, events: CarafeEvent[], blocks: Turn
  * too much, the surviving results are clipped — with the same marker the rest
  * of the trace uses, so following it works.
  */
-export function capTurnPieces(sessionId: string, turn: EventPieces[], turnCap: number = TAIL_TURN_MAX_CHARS): EventPieces[] {
+export function capTurnPieces(sessionId: string, turn: EventPieces[], turnCap: number = TAIL_TURN_MAX_CHARS, protectedAssistantSeq?: number): EventPieces[] {
+  void protectedAssistantSeq;
   if (sizeOfPieces(turn) <= turnCap) return turn;
 
   // The calls the omission may drop. A helper's block is NOT one of them: it is
@@ -2345,6 +2431,22 @@ export const isCallPiece = (piece: EventPieces): boolean => piece.lines.some((li
 export const isResultPiece = (piece: EventPieces): boolean => piece.lines.some((line) => RESULT_LINE_RE.test(line));
 export const isUserPiece = (piece: EventPieces): boolean => piece.lines.some((line) => line.startsWith("**user:**"));
 export const isAssistantTextPiece = (piece: EventPieces): boolean => piece.lines.some((line) => line.startsWith("**assistant:**"));
+
+interface OutgoingHandover { seq: number; lines: string[] }
+
+/** A long final assistant message addressed to the next agent is shown once at the top. */
+function outgoingHandover(piece: EventPieces | undefined): OutgoingHandover | null {
+  if (!piece || !isAssistantTextPiece(piece)) return null;
+  const text = piece.lines.filter((line) => line.startsWith("**assistant:**")).map((line) => line.replace(/^\*\*assistant:\*\*\s?/, "")).join("\n");
+  const lines = text.split("\n");
+  if (lines.length < 20) return null;
+  const opening = lines.slice(0, 3).join(" ");
+  if (!text.includes(":::writing{") && !/paste this into the other agent|\bhandover\b|brief for the next session/i.test(opening)) return null;
+  return {
+    seq: piece.seq,
+    lines: lines.filter((line) => !/^\s*:::writing\{.*\}\s*$/.test(line) && !/^\s*:::\s*$/.test(line)),
+  };
+}
 
 /**
  * A piece the head/last selection may drop. A helper's block is a tool call by
@@ -2529,13 +2631,14 @@ export function clipLongLines(sessionId: string, piece: EventPieces, maxLines: n
 }
 
 /** Every turn in a rendered tail, capped. */
-export function capTail(sessionId: string, pieces: EventPieces[], turnCap: number = TAIL_TURN_MAX_CHARS): EventPieces[] {
+export function capTail(sessionId: string, pieces: EventPieces[], turnCap: number = TAIL_TURN_MAX_CHARS, protectedAssistantSeq?: number): EventPieces[] {
   const turns: EventPieces[][] = [];
   for (const piece of pieces) {
     // a Claude Code tool RESULT is a user event; it does not open a turn
     if ((isUserPiece(piece) && !isResultPiece(piece)) || !turns.length) turns.push([piece]);
     else turns.at(-1)!.push(piece);
   }
+  void protectedAssistantSeq;
   return turns.flatMap((turn) => capTurnPieces(sessionId, turn, turnCap));
 }
 

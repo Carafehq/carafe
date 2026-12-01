@@ -65,6 +65,44 @@ test("handoff accepts --questions before the id", () => {
 
 });
 
+test("handoff --json emits one machine-readable object and keeps notes on stderr", () => {
+  const root = join(workspace, "json-store");
+  const store = new CarafeStore(root);
+  const id = "22222222-2222-4222-8222-222222222222";
+  const event: CarafeEvent = {
+    ts: "2026-09-20T10:00:00Z", tool: "codex", sessionId: id, seq: 0, kind: "user",
+    raw: { timestamp: "2026-09-20T10:00:00Z", type: "event_msg", payload: { type: "user_message", message: "Ship it with ghp_12345678901234567890" } },
+  };
+  sealSession(store, "codex", id, [event]);
+  const d: SessionDistillate = {
+    tool: "codex", sessionId: id, sourcePath: id, title: "JSON handoff", titleSource: "derived",
+    cwd: null, gitBranch: null, startTs: event.ts, endTs: event.ts, lastActivityTs: event.ts,
+    internal: false, hasUserText: true, eventCount: 1, toolUseCount: 0, sidechain: false, rawBytes: 0, version: 1,
+  };
+  mkdirSync(join(root, "distillate", "codex"), { recursive: true });
+  writeFileSync(store.distillatePath("codex", id), JSON.stringify(d));
+  const result = Bun.spawnSync([process.execPath, "run", cli, "handoff", id, "--json", "--no-arm", "--no-live", "--to", "codex"], { cwd: process.cwd(), env: env(root), stdout: "pipe", stderr: "pipe" });
+  expect(result.exitCode, result.stderr.toString()).toBe(0);
+  const output = result.stdout.toString().trim();
+  const json = JSON.parse(output) as Record<string, any>;
+  expect(output.split("\n")).toHaveLength(1);
+  expect(json.file).toBe(join(root, "handoffs", `${id}.md`));
+  expect(json.continue).toBe(`Read ${json.file} and continue the work`);
+  expect(json.session).toEqual({ id, tool: "codex", title: "JSON handoff" });
+  expect(json.bytes).toBe(readFileSync(json.file).byteLength);
+  expect(json.tokensEstimate).toBe(Math.round(json.bytes / 2.7));
+  expect(json.tier).toBe("full");
+  expect(json.redactions).toEqual({ "github-token": 1 });
+  expect(json.answers).toBe("missing");
+  expect(result.stderr.toString()).toContain("No outgoing-agent answers");
+});
+
+test("handoff --json reports failures as one stdout JSON object", () => {
+  const result = Bun.spawnSync([process.execPath, "run", cli, "handoff", "missing-session", "--json", "--no-live"], { cwd: process.cwd(), env: env(join(workspace, "empty-store")), stdout: "pipe", stderr: "pipe" });
+  expect(result.exitCode).not.toBe(0);
+  expect(result.stdout.toString().trim()).toBe(JSON.stringify({ error: 'no session found for "missing-session". try: carafe list' }));
+});
+
 describe("help is inert", () => {
   test("state-changing commands print usage without creating a store", () => {
     const commands = [

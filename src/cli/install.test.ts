@@ -23,7 +23,7 @@ describe("installer channels", () => {
   const INSTALL = join(import.meta.dir, "../../install.sh");
   let LISTING = "[]";
 
-  function install(args: string[], listing = LISTING): { code: number; stderr: string; requested: string[] } {
+  function install(args: string[], listing = LISTING, curlExit = "22"): { code: number; stderr: string; requested: string[] } {
     const dir = mkdtempSync(join(tmpdir(), "carafe-install-"));
     try {
       const bin = join(dir, "bin");
@@ -37,7 +37,7 @@ describe("installer channels", () => {
         '  *"/releases?per_page=100") cat "$STUB_DIR/listing.json" ;;',
         '  */releases/tags/*) printf \'{"tag_name": "%s", "assets": []}\' "${url##*/}" ;;',
         '  */releases/latest) printf \'{"tag_name": "v0.1.11", "assets": []}\' ;;',
-        "  *) exit 22 ;;",
+        '  *) exit "${CURL_EXIT:-22}" ;;',
         "esac",
         "",
       ].join("\n"));
@@ -47,6 +47,7 @@ describe("installer channels", () => {
         env: {
           PATH: `${bin}:/usr/bin:/bin`, HOME: dir, STUB_DIR: dir, CARAFE_INSTALL_DIR: join(dir, "install"),
           CARAFE_FORCE_INSTALL: "1", CARAFE_START_WATCHER: "no", CARAFE_GITHUB_TOKEN: "", GITHUB_TOKEN: "",
+          CURL_EXIT: curlExit,
         },
         stdout: "pipe", stderr: "pipe",
       });
@@ -63,6 +64,15 @@ describe("installer channels", () => {
     expect(r.stderr).toContain("no asset named carafe-0.1.11-");
     expect(r.requested.some((u) => u.endsWith("/releases/latest"))).toBe(true);
     expect(r.requested.some((u) => u.includes("per_page"))).toBe(false);
+  });
+
+  test("a dropped asset download reports curl failure instead of no asset", () => {
+    const r = install([], LISTING, "56");
+    expect(r.code).not.toBe(0);
+    expect(r.stderr).toContain("download failed for carafe-0.1.11-");
+    expect(r.stderr).toContain("curl exit code 56");
+    expect(r.stderr).toContain("Please re-run the installer");
+    expect(r.stderr).not.toContain("no asset named");
   });
 
 });
