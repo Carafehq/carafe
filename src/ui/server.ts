@@ -5,14 +5,14 @@
  * Reuses the same engine as the CLI (search index, session queries, handoff).
  */
 import { existsSync, readdirSync } from "fs";
-import { join, resolve } from "path";
+import { join } from "path";
 import { CarafeStore } from "../format/store";
 import type { SessionDistillate } from "../format/distillate";
 import { SEARCH_MAX_MS_PER_TICK, SEARCH_MAX_SESSIONS_PER_TICK, SearchIndex, type SearchReindexResult } from "../search/index";
 import { activityTs, findSession, isNoise, isSpawned, listWithHierarchy } from "../query/sessions";
 import { readSession } from "../format/sessions";
 import { extractPieces } from "../handoff/pieces";
-import { forkPredecessorLine, handoffPredecessorLine, runHandoff } from "../handoff/handoff";
+import { runHandoff } from "../handoff/handoff";
 import { CHARS_PER_TOKEN, tokenEstimate } from "../handoff/render";
 import { summarize } from "../query/summary";
 import { runImport } from "../cli/import";
@@ -127,6 +127,15 @@ export function recentSessions(
  *  agent actually pays — exactly the error that makes it read the wrong thing. */
 export function handoffTokens(bytes: number): { tokens: number; tokenLabel: string } {
   return { tokens: Math.round(bytes / CHARS_PER_TOKEN), tokenLabel: tokenEstimate(bytes) };
+}
+
+/** Report this run's selection, even if an older chain file still exists. */
+export async function handoffResponse(store: CarafeStore, body: { id: string; to?: string }): Promise<Response> {
+  const d = findSession(store, body.id);
+  if (!d) return json({ error: "not found" }, 404);
+  const output = await runHandoff(d.sessionId, { store, to: body.to, interactive: false });
+  if (!output) throw new Error("Handoff file was not written");
+  return json({ ok: true, file: output.file, ...handoffTokens(output.chars), to: body.to, predecessorLine: output.predecessorLine });
 }
 
 /** One bounded corpus refresh shared by the UI sync loop and its receive hook. */
@@ -364,13 +373,7 @@ export async function runUI(opts: { port?: number; open?: boolean } = {}): Promi
 
         if (p === "/api/handoff" && req.method === "POST") {
           const body = await req.json() as { id: string; to?: string };
-          // runHandoff writes the file + logs; capture the outcome by re-deriving it cheaply
-          const d = findSession(store, body.id);
-          if (!d) return json({ error: "not found" }, 404);
-          await runHandoff(body.id, { store, to: body.to, interactive: false });
-          const file = resolve(store.root, "handoffs", `${d.sessionId}.md`);
-          const bytes = (await Bun.file(file).text()).length;
-          return json({ ok: true, file, ...handoffTokens(bytes), to: body.to, predecessorLine: [handoffPredecessorLine(store, d), forkPredecessorLine(store, d)].filter(Boolean).join("\n") || null });
+          return await handoffResponse(store, body);
         }
 
         return new Response("not found", { status: 404 });

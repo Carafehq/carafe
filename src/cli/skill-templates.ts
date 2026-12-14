@@ -73,6 +73,7 @@ With no arguments, greet with \`carafe list\` and offer the moves below.
 - "hand this work to another tool" →
   \`carafe handoff <session-id|latest|current>\` — writes a brief
   and prints the exact continue-statement to give any tool.
+  The handoff covers the whole chain automatically, and \`--no-chain\` gives just this session.
 - "state of the whole project" →
   \`carafe brief --project <path>\` (if available in this build; fall back to
   \`carafe list\` + \`carafe key-moments\` when the command is missing)
@@ -155,6 +156,7 @@ If \`carafe --version\` fails, tell the user to install carafe first and stop.
 - "hand this work to another tool" →
   \`carafe handoff <session-id|latest|current>\` — writes a brief
   and prints the exact continue-statement to give any tool.
+  The handoff covers the whole chain automatically, and \`--no-chain\` gives just this session.
 - "state of the whole project" →
   \`carafe brief --project <path>\` (if available in this build; fall back to
   \`carafe list\` + \`carafe key-moments\` when the command is missing)

@@ -164,7 +164,7 @@ function resolveSuperseded(store: CarafeStore, d: SessionDistillate, seen = new 
 }
 
 /** Every stored id, as `<tool>/<id>` pairs — the search space for a prefix. */
-function storedIds(store: CarafeStore): Array<{ tool: string; id: string }> {
+export function storedIds(store: CarafeStore): Array<{ tool: string; id: string }> {
   const base = join(store.root, "distillate");
   const out: Array<{ tool: string; id: string }> = [];
   let tools: string[] = [];

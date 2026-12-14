@@ -6,7 +6,7 @@ declare const CARAFE_BUILD_VERSION: string | undefined;
 declare const CARAFE_BUILD_TARGET: string | undefined;
 declare const CARAFE_BUILD_CHANNEL: string | undefined;
 
-export const VERSION = typeof CARAFE_BUILD_VERSION === "string" ? CARAFE_BUILD_VERSION : "0.1.1";
+export const VERSION = typeof CARAFE_BUILD_VERSION === "string" ? CARAFE_BUILD_VERSION : "0.1.2";
 export const BUILD_TARGET = typeof CARAFE_BUILD_TARGET === "string" ? CARAFE_BUILD_TARGET : "source";
 
 /**

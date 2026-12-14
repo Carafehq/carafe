@@ -19,6 +19,7 @@ import { healthUrlsFromTrace, stateFromTrace } from "./state";
 import { preparedPieces } from "./render";
 import { renderHandoff, reposWorkedIn, tokenEstimate, type HelperTrace } from "./render";
 import { appendHandoffEvent } from "../board/observe";
+import { renderChain } from "./chain";
 
 export interface HandoffOpts {
   store?: CarafeStore;
@@ -26,6 +27,7 @@ export interface HandoffOpts {
   to?: string;
   thinking?: boolean;
   noArm?: boolean;
+  noChain?: boolean;
   live?: boolean;
   noLive?: boolean;
   answers?: string;
@@ -65,7 +67,9 @@ export function forkPredecessorLine(store: CarafeStore, d: { forkOf?: string; fo
   return `This fork starts from ${id.slice(0, 10)} "${title}"; its own work begins at ${at}; for the earlier history run: carafe handoff ${id.slice(0, 10)}`;
 }
 
-export async function runHandoff(sessionArg: string, opts: HandoffOpts = {}): Promise<void> {
+interface HandoffOutput { file: string; predecessorLine: string | null; chars: number }
+
+export async function runHandoff(sessionArg: string, opts: HandoffOpts = {}): Promise<HandoffOutput | undefined> {
   const store = opts.store ?? new CarafeStore();
 
   const d = sessionArg === "latest"
@@ -138,29 +142,47 @@ export async function runHandoff(sessionArg: string, opts: HandoffOpts = {}): Pr
   if (!opts.json && sessionArg === "current" && !answers.some((a) => Date.parse(a.writtenAt ?? "") > Date.parse(lastMessage ?? ""))) console.log(questionsText(store.root, d.sessionId));
   const peerTraces: PeerTrace[] = [];
   const answeredAt = writtenAtOf(answers);
+  const withChain = !opts.noChain && d.handoffSourceId;
   if (answeredAt != null) for (const peer of listSessions(store)) {
     if (peer.sessionId === d.sessionId || !(Date.parse(activityTs(peer) ?? "") > answeredAt)) continue;
-    try { peerTraces.push({ sessionId: peer.sessionId, title: peer.title, tool: peer.tool, cwd: peer.cwd, events: readSession(store, peer.tool, peer.sessionId) }); } catch { /* unreadable peer */ }
+    if (!withChain) {
+      try { peerTraces.push({ sessionId: peer.sessionId, title: peer.title, tool: peer.tool, cwd: peer.cwd, events: readSession(store, peer.tool, peer.sessionId) }); } catch { /* unreadable peer */ }
+      continue;
+    }
+    // A large predecessor can also be a peer. Read peers on demand so the
+    // head's collision map does not retain every predecessor's events.
+    peerTraces.push({ sessionId: peer.sessionId, title: peer.title, tool: peer.tool, cwd: peer.cwd, events: () => {
+      try { return readSession(store, peer.tool, peer.sessionId); } catch { return []; }
+    } });
   }
   const rendered = renderHandoff(d, events, {
     includeThinking: opts.thinking, now: opts.now, siblings, helperTraces, peerTraces,
     live, answers, answerFacts: { traceBranches, traceUrls: new Set(healthUrls) },
   });
-  const relationLines = [handoffPredecessorLine(store, d), forkPredecessorLine(store, d)].filter((line): line is string => !!line);
-  const predecessorLine = relationLines.join("\n");
-  const text = relationLines.length ? `${relationLines.join("\n\n")}\n\n${rendered.text}` : rendered.text;
+  const fork = forkPredecessorLine(store, d);
+  const relationLines = [handoffPredecessorLine(store, d), fork].filter((line): line is string => !!line);
+  const plain = [...relationLines, rendered.text].join("\n\n");
   const { tier, lines, redactionHits, tailStartSeq } = rendered;
   if (!opts.noArm) armReflex(store, d, { armedAtSeq: events.at(-1)?.seq ?? 0, tailStartSeq });
   // v6/V8 — the handoff is still written: a session whose agent is gone must
   // still hand off. The person running the command is told what is missing, in
   // the file's own words (the note names the agent's own handover when there is one).
-  const noAnswersNote = text.split("\n").find((line) => line.startsWith("**No outgoing-agent answers.**"));
+  const noAnswersNote = plain.split("\n").find((line) => line.startsWith("**No outgoing-agent answers.**"));
   if (noAnswersNote) console.error(noAnswersNote.replace(/\*\*/g, ""));
 
   const dir = join(store.root, "handoffs");
   mkdirSync(dir, { recursive: true });
-  const outPath = resolve(dir, `${d.sessionId}.md`);
-  writeFileSync(outPath, text);
+  const sessionFile = resolve(dir, `${d.sessionId}.md`);
+  writeFileSync(sessionFile, plain);
+  const chain = withChain
+    ? renderChain({ store, head: d, headEvents: events, headPieces: pieces,
+        opts: { includeThinking: opts.thinking }, hits: redactionHits })
+    : null;
+  const text = chain ? chain.prefix + [chain.summary, fork, rendered.text].filter(Boolean).join("\n\n") : plain;
+  const outPath = chain ? resolve(dir, `${d.sessionId}.chain.md`) : sessionFile;
+  if (chain) writeFileSync(outPath, text);
+  const predecessorLine = chain?.summary ?? relationLines.join("\n");
+  const output = { file: outPath, predecessorLine: predecessorLine || null, chars: text.length };
   appendHandoffEvent(store.root, d, { path: outPath, tier });
 
   const totalRedactions = Object.values(redactionHits).reduce((a, b) => a + b, 0);
@@ -177,8 +199,9 @@ export async function runHandoff(sessionArg: string, opts: HandoffOpts = {}): Pr
       tier,
       redactions: redactionHits,
       answers: answers.length ? "present" : "missing",
+      ...(chain ? { sessionFile, chain: chain.ids, stoppedBecause: chain.stoppedBecause } : {}),
     }));
-    return;
+    return output;
   }
 
   console.log(`
@@ -186,12 +209,13 @@ handoff ready → ${label}
   from: ${d.tool} session "${d.title ?? d.sessionId}"
   tier: ${tier === "full" ? "full pure trace" : "LAYERED (orientation + directory + tail; optional full trace retrieval if carafe is installed)"}
   ${lines} trace lines · carries ${carriedFiles} files${totalRedactions ? ` · ${totalRedactions} secret(s) redacted (${Object.keys(redactionHits).join(", ")})` : ""}
-  file: ${outPath} (${(Buffer.byteLength(text) / 1024).toFixed(0)}KB ${tokenEstimate(text.length)})
+  file: ${outPath} (${(Buffer.byteLength(text) / 1024).toFixed(0)}KB ${tokenEstimate(text.length)})${chain ? `\n  this session alone: ${sessionFile}` : ""}
 `);
 
   if (predecessorLine) console.log(`${predecessorLine}\n`);
 
   console.log(`Read ${outPath} and continue the work\n`);
+  return output;
 }
 
 /** The files each sibling session touched most. Read from the trace, capped at

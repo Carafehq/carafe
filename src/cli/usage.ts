@@ -18,6 +18,7 @@ usage:
   carafe map [id]                             persisted live-mux parent/child session maps
   carafe read <archive.carafe.enc>            decrypt a live-mux transcript (inside a managed agent)
   carafe handoff <id|latest|current> [--to LABEL]  handoff ready → any agent (optional display label only)
+    [--no-chain]                              write only this session's brief (default includes earlier handoffs)
     [--live]                                  ...and re-check the remotes and health URLs (MAKES NETWORK REQUESTS)
     [--no-live]                               skip all network checks for this run
     [--questions] [--answers PATH] [--json]    ...the five questions to answer first, or a written answer file

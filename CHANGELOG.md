@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.2
+
+- **A handoff covers the whole line of work.** When a session was started from a carafe
+  handoff, `carafe handoff` (and Hand Off in the menu bar and browser UI) also writes
+  `<id>.chain.md`: every earlier session in the chain, oldest first, each with a dated outline
+  of its chapters, its rules and decisions, and the work it did after handing off, which the
+  next session never saw. Then the current session's usual handoff. The usual `<id>.md` is
+  still written, unchanged; `--no-chain` gives only the current session.
+- **Chapter titles** no longer read `$(cat <<'EOF'` when a commit message was written with a
+  heredoc; the commit's real subject is used.
+
 ## 0.1.1
 
 - **Codex: your own messages are back.** Codex 0.147 and later store prompts in a new shape;

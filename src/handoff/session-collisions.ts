@@ -9,20 +9,21 @@ import { absolutePath, commandSegments, expandCommandVars, pathArgument, worktre
 import type { RefChange } from "./ref-changes";
 
 const canonical = (path: string): string => { try { return realpathSync(path); } catch { return path; } };
-export interface PeerTrace { sessionId: string; title: string | null; tool: string; cwd: string | null; events: CarafeEvent[] }
+export interface PeerTrace { sessionId: string; title: string | null; tool: string; cwd: string | null; events: CarafeEvent[] | (() => CarafeEvent[]) }
 export function sessionCollisionLines(peers: PeerTrace[], repos: string[], at: number | null, changes: RefChange[]): string[] {
-  if (at == null) return [];
+  if (at == null || !repos.length) return [];
   const keyOf = (path: string | null): string | null => { const key = workspaceKey(path); return key ? canonical(key) : null; };
   const keys = new Set(repos.map(keyOf));
   const rows: Array<{ at: number; line: string }> = [];
   for (const peer of peers) {
-    const active = peer.events.filter((e) => Date.parse(e.ts ?? "") > at && ["user", "assistant", "tool_use", "tool_result"].includes(e.kind));
+    const events = typeof peer.events === "function" ? peer.events() : peer.events;
+    const active = events.filter((e) => Date.parse(e.ts ?? "") > at && ["user", "assistant", "tool_use", "tool_result"].includes(e.kind));
     if (!active.length) continue;
-    const pieces = extractPieces(peer.events, {}, {});
+    const pieces = extractPieces(events, {}, {});
     const touched = new Set<string>();
     if (keys.has(keyOf(peer.cwd)) && peer.cwd) touched.add(keyOf(peer.cwd)!);
     const created = new Set<string>();
-    for (const call of boundCalls(peer.events, pieces)) {
+    for (const call of boundCalls(events, pieces)) {
       if (!(Date.parse(call.ts ?? "") > at)) continue;
       if (call.filePath) {
         const file = absolutePath(call.filePath, peer.cwd);

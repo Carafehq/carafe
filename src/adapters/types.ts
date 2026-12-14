@@ -83,7 +83,7 @@ const CODEX_REQUEST_HEADING = /#*\s*My request for Codex:/;
 /** A session STARTED FROM A CARAFE HANDOFF opens with carafe's own instruction.
  *  Several sessions continued from one source would otherwise share a title and
  *  be indistinguishable in a ~56-character menu. */
-const HANDOFF_OPENER = /^Read\s+(\S*\/handoffs\/(\S+?)\.(?:md|carafe))(?=\s|$)/;
+const HANDOFF_OPENER = /^Read\s+(\S*\/handoffs\/(\S+?)\.(?:chain\.md|md|carafe))(?=\s|$)/;
 /** A word that steers the work without naming it. Shared with chapter titles
  *  (`src/keymoments/chapters.ts`) so "what counts as a real instruction" is
  *  defined once. */

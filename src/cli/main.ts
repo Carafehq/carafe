@@ -228,7 +228,7 @@ switch (cmd) {
   }
   case "handoff":
     if (!positional[0]) {
-      const message = "usage: carafe handoff <id|latest|current> [--to LABEL] [--thinking] [--no-arm] [--live|--no-live] [--answers PATH] [--questions] [--json]";
+      const message = "usage: carafe handoff <id|latest|current> [--to LABEL] [--thinking] [--no-arm] [--no-chain] [--live|--no-live] [--answers PATH] [--questions] [--json]";
       if (has("json")) { console.log(JSON.stringify({ error: message })); process.exit(1); }
       console.error(message); process.exit(1);
     }
@@ -236,7 +236,7 @@ switch (cmd) {
       await importForFreshness(has("json"));
       // --live is the explicit per-run network override. Without it, only health
       // hosts with stored human TTY permission may be contacted; git stays local.
-      await runHandoff(positional[0], { to: flag("to"), thinking: has("thinking"), noArm: has("no-arm"), live: has("live"), noLive: has("no-live"), answers: flag("answers"), questions: has("questions"), json: has("json") });
+      await runHandoff(positional[0], { to: flag("to"), thinking: has("thinking"), noArm: has("no-arm"), noChain: has("no-chain"), live: has("live"), noLive: has("no-live"), answers: flag("answers"), questions: has("questions"), json: has("json") });
     } catch (error) {
       if (!has("json")) throw error;
       console.log(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }));

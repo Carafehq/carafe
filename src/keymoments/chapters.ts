@@ -7,6 +7,7 @@ import { extractMoments } from "./detect";
 import { commandOf, type KeyMoment } from "./extract";
 import { toolRuns, type ToolRun } from "./signals";
 import { CcCallLedger, ccCallOf, CodexUsageMeter, codexTotalsOf, newTokens } from "../query/usage";
+import { redactText } from "../redact/basic";
 import { cleanSentence, firstQuotableSentence } from "./sentences";
 
 export type ChapterBoundary = "start" | "gap" | "branch" | "cwd" | "drift" | "merge";
@@ -343,8 +344,7 @@ function newTokensBySeq(events: CarafeEvent[]): Map<number, number> {
 /** The session's chapters, moments and failure counts in one call — the shared
  *  entry point behind `carafe chapters` and the handoff's chapter headers, so
  *  the two can never disagree about how many things failed in a chapter. */
-export function sessionChapters(events: CarafeEvent[], pieces: EventPieces[], options: ChapterOpts = {}): Chapter[] {
-  const set = extractMoments({ events, pieces });
+export function sessionChapters(events: CarafeEvent[], pieces: EventPieces[], options: ChapterOpts = {}, set = extractMoments({ events, pieces })): Chapter[] {
   return segmentChapters(events, pieces, options, set.moments, set.context.runs);
 }
 
@@ -363,8 +363,26 @@ export const CHAPTER_TITLE_CHARS = 90;
  *  title rules that share it. */
 import { BARE_COMMAND_RE } from "../adapters/types";
 const MIN_TITLE_USER_CHARS = 24;
-const COMMIT_MESSAGE_RE = /\bgit\b[^\n]*\bcommit\b[^\n]*?-m\s+(?:"([^"]+)"|'([^']+)')/;
+const COMMIT_MESSAGE_RE = /\bgit\b[^\n]*\bcommit\b[^\n]*?-m\s+(?:"([^"]+)"|'([^']+)')/d;
 const COMMIT_RESULT_RE = /^\[[\w./+-]+\s+(?:\(root-commit\)\s+)?[0-9a-f]{7,40}\]\s+(.+)$/;
+
+function commitSubject(command: string): string | undefined {
+  const match = COMMIT_MESSAGE_RE.exec(command);
+  const subject = match?.[1] ?? match?.[2];
+  if (!subject?.startsWith("$(") || !subject.includes("<<")) return subject;
+
+  // In "$(cat <<"EOF" ...)" the inner quote ends the capture early.
+  // Read from the original argument so quotes in the subject survive too.
+  const range = match?.indices?.[1] ?? match?.indices?.[2];
+  if (!range) return;
+  const argument = command.slice(range[0]);
+  const opener = /^\$\([^\n]*?<<-?[ \t]*(['"]?)([\w.-]+)\1[^\n]*\n/.exec(argument);
+  if (!opener) return;
+  const first = argument.slice(opener[0].length).trimStart().split("\n", 1)[0]?.trim();
+  if (!first || first === opener[2]) return;
+  // The plain handoff also needs the newly exposed raw line masked before clipping.
+  return redactText(first).text;
+}
 
 /** A commit subject or a user line, cleaned the way a quoted sentence is —
  *  markers and emphasis off, trailers cut — but not required to be a sentence. */
@@ -384,6 +402,9 @@ export function chapterTitles(
   chapters: Chapter[],
   blocks: TurnBlock[],
   moments: KeyMoment[] = [],
+  // Commands come from raw events. Allow egress callers to mask a subject
+  // before truncation can split a secret across the title boundary.
+  prepareSubject: (subject: string) => string = subject => subject,
 ): Map<number, string> {
   const titles = new Map<number, string>();
   const commandsBySeq = new Map<number, string[]>();
@@ -411,9 +432,8 @@ export function chapterTitles(
     for (const [seq, commands] of commandsBySeq) {
       if (!inRange(chapter, seq)) continue;
       for (const command of commands) {
-        const match = COMMIT_MESSAGE_RE.exec(command);
-        const subject = match?.[1] ?? match?.[2];
-        if (subject) { commit = titleOf(subject, CHAPTER_TITLE_CHARS); break; }
+        const subject = commitSubject(command);
+        if (subject) { commit = titleOf(prepareSubject(subject), CHAPTER_TITLE_CHARS); break; }
       }
       if (commit) break;
     }
